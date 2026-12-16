@@ -143,24 +143,24 @@ class ChatAdapter:
         return payload
 
     def _inference_credential(self) -> SecretStr | None:
-        """Resolve a header-safe credential isolated from API and reporting roles."""
-        credential = self._settings.secret(self.config.credential_env)
+        """Resolve a header-safe credential isolated from API, reporting and other providers."""
+        settings = self._settings
+        credential = settings.secret(self.config.credential_env)
         if credential is not None and any(
             not "!" <= char <= "~" for char in credential.get_secret_value()
         ):
             raise ProviderFailure("invalid_inference_credential")
-        protected = (
-            self._settings.operator_token_env,
-            self._settings.reader_token_env,
-            *(
-                provider.reporting_credential_env
-                for provider in self._settings.providers.values()
-                if provider.kind is ProviderKind.OPENAI
-            ),
-        )
-        if credential is not None and any(
-            credential == self._settings.secret(name) for name in protected
-        ):
+        if credential is None:
+            return None
+        protected: list[str | None] = [settings.operator_token_env, settings.reader_token_env]
+        for name, provider in settings.providers.items():
+            if name != self.name:
+                # A key reused across vendors is sent to each of their endpoints.
+                protected.append(provider.credential_env)
+            # Subscription reporting may reuse only its own provider's inference key.
+            if name != self.name or provider.kind is ProviderKind.OPENAI:
+                protected.append(provider.reporting_credential_env)
+        if any(credential == settings.secret(env) for env in protected):
             raise ProviderFailure("shared_inference_credential")
         return credential
 

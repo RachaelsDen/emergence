@@ -62,8 +62,13 @@ def harness(migrated_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
         update={
             "providers": {
                 **base.providers,
-                "disabled": base.providers["p"].model_copy(update={"enabled": False}),
-                "local": settings_for(ProviderKind.LLAMACPP).providers["p"],
+                # A key reused across providers is refused before dispatch.
+                "disabled": base.providers["p"].model_copy(
+                    update={"enabled": False, "credential_env": "TEST_RECOVERY_DISABLED"}
+                ),
+                "local": settings_for(ProviderKind.LLAMACPP)
+                .providers["p"]
+                .model_copy(update={"credential_env": None}),
             },
             "database_path": migrated_path,
             "spool_path": migrated_path.parent / "recovery-spool",

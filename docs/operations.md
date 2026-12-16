@@ -113,7 +113,11 @@ The examples are candidates, not tested account settings.
 
 Z.ai and MiniMax reporting may fall back to their own inference credential.
 Do not reuse an inference credential from another configured provider for
-reporting, even if that provider is disabled.
+reporting, even if that provider is disabled. The reverse also holds: inference
+refuses to dispatch (`shared_inference_credential`) when a provider's inference
+credential equals any other configured provider's inference or reporting
+credential, including a disabled provider's, or an API role token. Give each
+vendor its own named variable.
 
 The example starts at one concurrent request per provider, a 30-second
 deadline, 4096 conservative input units and at most 256 output tokens per
