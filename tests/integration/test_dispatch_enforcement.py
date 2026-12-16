@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from _gateway_fixture import answer, gateway_for, invocation, settings_for
+from _gateway_fixture import NOW, answer, gateway_for, invocation, settings_for
 from anyio import Event, create_task_group, fail_after, sleep_forever
 from pydantic import JsonValue
 from sqlalchemy import func, select, text
@@ -43,7 +43,7 @@ async def test_timeout_and_restart_preserve_identity_and_hold_without_redispatch
     async with gateway_for(migrated_path, settings, timeout) as (gateway, ledger, _, _):
         first = await gateway.infer(invocation(), "same-key")
         assert first.state is RequestState.AMBIGUOUS
-        assert (await ledger.balance("p")).reserved == Decimal("0.03")
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
     async with gateway_for(migrated_path, settings, timeout) as (gateway, ledger, _, _):
         replay = await gateway.infer(invocation(), "same-key")
         assert replay.request_id == first.request_id
@@ -51,7 +51,7 @@ async def test_timeout_and_restart_preserve_identity_and_hold_without_redispatch
         assert replay.state is RequestState.AMBIGUOUS
         with pytest.raises(GatewayError, match="idempotency_conflict"):
             await gateway.infer(invocation(content="different"), "same-key")
-        assert (await ledger.balance("p")).reserved == Decimal("0.03")
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
     assert calls == ["/v1/chat/completions"]
 
 
@@ -98,7 +98,7 @@ async def test_replay_recovers_when_the_output_and_fallback_write_both_fail(
             assert replay.replayed and replay.request_id == request_id
             assert replay.state is RequestState.AMBIGUOUS
             assert replay.error_code == "interrupted_after_dispatch" and replay.result is None
-        assert (await ledger.balance("p")).reserved == Decimal("0.03")
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
         async with db.session() as session:
             (claim,) = await live_claims(session)
             assert (claim.state, claim.remaining_bytes) == ("ambiguous", 0)
@@ -109,7 +109,7 @@ async def test_replay_recovers_when_the_output_and_fallback_write_both_fail(
         assert calls == ["/v1/chat/completions"]
         resolved = await gateway.resolve(request_id, None, "Confirmed no charge", "operator")
         assert resolved.state is RequestState.RESOLVED
-        assert (await ledger.balance("p")).reserved == 0
+        assert (await ledger.balance("p", NOW)).reserved == 0
         assert (await gateway.infer(invocation(), "next")).state is RequestState.COMPLETED
 
 
@@ -126,7 +126,7 @@ async def test_known_free_rejection_releases_funds_and_replays_failure(migrated_
         replay = await gateway.infer(invocation(), "unauthorized")
         assert first.state is RequestState.FAILED
         assert replay.replayed and replay.request_id == first.request_id
-        assert (await ledger.balance("p")).reserved == 0
+        assert (await ledger.balance("p", NOW)).reserved == 0
     assert calls == ["/v1/chat/completions"]
 
 
@@ -143,7 +143,7 @@ async def test_received_answer_with_missing_usage_retains_financial_hold(
         result = await gateway.infer(invocation(), "missing-usage")
         assert result.state is RequestState.AMBIGUOUS
         assert result.result is not None and result.result.content == "bounded answer"
-        assert (await ledger.balance("p")).reserved == Decimal("0.03")
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
 
 
 @pytest.mark.anyio
@@ -160,7 +160,7 @@ async def test_provider_bound_violation_is_charged_and_disables_alias(migrated_p
         assert result.error_code == "billable_bound_violation"
         with pytest.raises(GatewayError, match="billable_bound_unverified"):
             await gateway.infer(invocation(), "next-request")
-        assert (await ledger.balance("p")).spent == Decimal("0.026")
+        assert (await ledger.balance("p", NOW)).spent == Decimal("0.026")
     assert calls == ["/v1/chat/completions"]
 
 
@@ -192,7 +192,7 @@ async def test_concurrent_spool_admission_rejects_without_leaking_a_hold(
                 finally:
                     release.set()
         assert results[0].state is RequestState.COMPLETED
-        balance = await ledger.balance("p")
+        balance = await ledger.balance("p", NOW)
         assert balance.reserved == 0
         assert balance.spent == Decimal("0.008")
         async with database.session() as session:
@@ -228,8 +228,8 @@ async def test_restart_settles_a_durable_response_without_calling_provider_again
     async with gateway_for(migrated_path, settings, respond) as (gateway, ledger, _, _):
         replay = await gateway.infer(invocation(), "settlement-crash")
         assert replay.state is RequestState.COMPLETED and replay.replayed
-        assert (await ledger.balance("p")).reserved == 0
-        assert (await ledger.balance("p")).spent == Decimal("0.008")
+        assert (await ledger.balance("p", NOW)).reserved == 0
+        assert (await ledger.balance("p", NOW)).spent == Decimal("0.008")
     assert calls == ["/v1/chat/completions"]
 
 
@@ -259,7 +259,7 @@ async def test_restart_before_dispatch_releases_reserved_funds(migrated_path: Pa
         replay = await gateway.infer(invocation(), "before-dispatch")
         assert replay.state is RequestState.FAILED
         assert replay.error_code == "interrupted_before_dispatch"
-        assert (await ledger.balance("p")).reserved == 0
+        assert (await ledger.balance("p", NOW)).reserved == 0
     assert calls == []
 
 
@@ -287,7 +287,7 @@ async def test_restart_after_interrupted_dispatch_retains_hold_and_never_replays
         replay = await gateway.infer(invocation(), "after-dispatch")
         assert replay.state is RequestState.AMBIGUOUS
         assert replay.error_code == "interrupted_after_dispatch"
-        assert (await ledger.balance("p")).reserved == Decimal("0.03")
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
         async with database.session() as session:
             assert (
                 await session.scalar(
@@ -313,7 +313,7 @@ async def test_explicit_provider_quota_rejection_blocks_further_local_policy_dis
     async with gateway_for(migrated_path, settings_for(), exhausted) as (gateway, ledger, _, _):
         first = await gateway.infer(invocation(), "provider-rejection")
         assert first.state is RequestState.FAILED
-        assert (await ledger.balance("p")).reserved == 0
+        assert (await ledger.balance("p", NOW)).reserved == 0
         with pytest.raises(GatewayError, match="provider_capacity_exhausted"):
             await gateway.infer(invocation(), "next-request")
     assert calls == ["/v1/chat/completions"]

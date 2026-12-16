@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from _gateway_fixture import answer, gateway_for, invocation, settings_for
+from _gateway_fixture import NOW, answer, gateway_for, invocation, settings_for
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import func, select
 from test_migrations import migrated_path as migrated_path
@@ -125,7 +125,7 @@ async def test_verified_openai_reasoning_uses_shared_output_cap(
         assert reasoning_bound.bounded
         assert reasoning_bound.included_in == "output"
         assert reasoning_bound.mechanism == "max_completion_tokens"
-        assert (await ledger.balance("p")).reserved == 0
+        assert (await ledger.balance("p", NOW)).reserved == 0
         async with database.session() as session:
             assert await session.scalar(select(func.count()).select_from(requests)) == 1
             assert await session.scalar(select(func.count()).select_from(request_reservations)) == 1
