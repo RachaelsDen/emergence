@@ -431,6 +431,27 @@ async def test_chunked_response_stops_at_the_byte_limit_mid_stream() -> None:
 
 
 @pytest.mark.anyio
+async def test_oversized_known_rejection_keeps_its_status_and_bounded_evidence() -> None:
+    base = configured(ProviderKind.ZAI)
+    settings = base.model_copy(
+        update={
+            "providers": {
+                "provider": base.providers["provider"].model_copy(
+                    update={"response_limit_bytes": 16}
+                )
+            }
+        }
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(429, content=b"x" * 64))
+    ) as client:
+        with pytest.raises(ProviderFailure, match="provider_rejected") as caught:
+            await Registry(settings, client).get("provider").infer(request())
+    assert caught.value.ambiguous is False and caught.value.status_code == 429
+    assert caught.value.raw_response == "x" * 16
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("status", "body"),
     [

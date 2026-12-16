@@ -211,12 +211,18 @@ class ChatAdapter:
                         remaining = self.config.response_limit_bytes - len(body)
                         if len(chunk) > remaining:
                             body.extend(chunk[:remaining])
+                            evidence = self._redactor.text(body.decode("utf-8", errors="replace"))
+                            if status_code in _REJECTED:
+                                # A known rejection is final even when its body was cut off.
+                                raise ProviderFailure(
+                                    "provider_rejected",
+                                    status_code=status_code,
+                                    raw_response=evidence,
+                                )
                             raise ProviderFailure(
                                 "provider_response_too_large",
                                 ambiguous=True,
-                                raw_response=self._redactor.text(
-                                    body.decode("utf-8", errors="replace")
-                                ),
+                                raw_response=evidence,
                             )
                         body.extend(chunk)
 
