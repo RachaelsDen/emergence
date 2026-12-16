@@ -51,7 +51,14 @@ async def test_wal_allows_writes_with_a_reader_and_is_required_for_readiness(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "damage", ["missing_version", "stale_version", "missing_trigger", "missing_gateway_trigger"]
+    "damage",
+    [
+        "missing_version",
+        "stale_version",
+        "missing_trigger",
+        "missing_gateway_trigger",
+        "missing_archive_trigger",
+    ],
 )
 async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: str) -> None:
     commands = {
@@ -59,6 +66,7 @@ async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: st
         "stale_version": "UPDATE alembic_version SET version_num = 'predecessor'",
         "missing_trigger": "DROP TRIGGER reservation_events_no_update",
         "missing_gateway_trigger": "DROP TRIGGER request_capacity_no_update",
+        "missing_archive_trigger": "DROP TRIGGER archive_destination_no_update",
     }
     async with Database(migrated_path) as database:
         assert await database.readiness()
@@ -107,3 +115,32 @@ def test_gateway_upgrade_preserves_initial_data_and_protects_account_binding(
         assert connection.execute(
             "SELECT organization, project FROM provider_accounts"
         ).fetchall() == [("original-org", "original-project")]
+
+
+def test_archive_destination_upgrade_binds_existing_acknowledgements_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "destination.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    record, digest = "a" * 64, "b" * 64
+    command.upgrade(config, "0002_gateway_state")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(f"INSERT INTO archive_references VALUES ('{record}', '{digest}', 10)")
+        connection.execute(f"INSERT INTO archive_outbox VALUES ('{record}', 'archived')")
+    command.upgrade(config, "head")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        assert connection.execute("SELECT record_id, state FROM archive_outbox").fetchall() == [
+            (record, "archived")
+        ]
+        # Records acknowledged before the revision are bound to the first of them.
+        assert connection.execute(
+            "SELECT singleton, record_id, checksum, size_bytes FROM archive_destination"
+        ).fetchall() == [(1, record, digest, 10)]
+        for values in (
+            (1, record, digest, 10),
+            (1, record, "c" * 64, 10),
+            (1, "d" * 64, "c" * 64, 10),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="append-only authority"):
+                connection.execute(f"INSERT OR REPLACE INTO archive_destination VALUES {values}")

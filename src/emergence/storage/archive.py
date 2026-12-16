@@ -1,6 +1,7 @@
 """Protected immutable local records and deterministic SQLite outbox recovery."""
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -26,6 +27,7 @@ from .database import Database
 from .models import archive_outbox, archive_references
 from .repositories import (
     ArchiveReference,
+    archive_witness,
     list_archive_references,
     register_archive_reference,
 )
@@ -34,6 +36,10 @@ _RECORD: Final = re.compile(r"[a-f0-9]{64}")
 _STAGING: Final = re.compile(r"\.stage-[a-zA-Z0-9_-]+")
 _FORMAT: Final = b"emergence-spool-v1"
 type _DirectoryVersion = tuple[int, int, int, int]
+# An archive in one of these states cannot be checked now; it is not a different archive.
+_OUTAGE_CODES: Final = frozenset(
+    {"archive_mount_absent", "archive_mount_unknown", "archive_io_timeout"}
+)
 
 
 class _DirectoryUsage:
@@ -317,11 +323,32 @@ class Spool:
                         )
                     )
                 )
-            recovered, version = await to_thread.run_sync(self._scan, known, archived)
+                witness = await archive_witness(session)
+            trusted = await self._destination_trusted(witness)
+            if witness is not None and not trusted:
+                # The witness is a content digest: it names the record to look for.
+                logging.getLogger("emergence").error(
+                    "archive_destination_changed witness=%s", witness.record_id
+                )
+            recovered, version = await to_thread.run_sync(self._scan, known, archived, trusted)
             async with self._db.write() as session:
                 for reference in recovered:
                     await register_archive_reference(session, reference)
             self._usage.snapshot = version, sum(reference.size_bytes for reference in recovered)
+
+    async def _destination_trusted(self, witness: ArchiveReference | None) -> bool:
+        """Reclaimed records are reachable only while their archive destination is."""
+        if witness is None:
+            return True
+        if self.archive is None:
+            return False
+        try:
+            return await self.archive.holds(witness)
+        except SpoolError as error:
+            # Only an unreachable destination defers the check; an unsafe one fails closed.
+            return error.code in _OUTAGE_CODES
+        except OSError:
+            return True
 
     def _ensure_directory(self) -> None:
         if self._usage.identity is not None:
@@ -464,14 +491,16 @@ class Spool:
                 _fsync_directory(self._path)
 
     def _scan(
-        self, known: tuple[ArchiveReference, ...], archived: set[str]
+        self, known: tuple[ArchiveReference, ...], archived: set[str], trusted: bool
     ) -> tuple[tuple[ArchiveReference, ...], _DirectoryVersion]:
-        # Startup may provision a new spool only when there is no local-only evidence.
+        # Startup may provision a new spool only when no local-only evidence is expected.
         try:
             metadata = self._check_directory()
         except FileNotFoundError:
             if any(reference.record_id not in archived for reference in known):
                 raise SpoolError("missing_record") from None
+            if not trusted:
+                raise SpoolError("archive_destination_changed") from None
             self._ensure_directory()
             metadata = self._check_directory()
         self._usage.bind(self._path, metadata)
@@ -487,9 +516,12 @@ class Spool:
         for reference in known:
             observed = discovered.get(reference.record_id)
             if observed is None:
-                if reference.record_id in archived:
-                    continue
-                raise SpoolError("missing_record")
+                if reference.record_id not in archived:
+                    raise SpoolError("missing_record")
+                if not trusted:
+                    # Acknowledged to an archive that is not the configured destination.
+                    raise SpoolError("archive_destination_changed")
+                continue
             if observed != reference:
                 raise SpoolError("reference_mismatch")
         for stage in stages:

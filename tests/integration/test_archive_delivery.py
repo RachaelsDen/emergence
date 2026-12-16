@@ -2,6 +2,7 @@ import errno
 import os
 from pathlib import Path
 from threading import Event
+from weakref import WeakValueDictionary
 
 import pytest
 from anyio import Path as AsyncPath
@@ -9,11 +10,12 @@ from anyio import create_task_group, fail_after, sleep, to_thread
 from sqlalchemy import select, text
 from test_migrations import migrated_path as migrated_path
 
-from emergence.storage import delivery
+from emergence.storage import archive, delivery
 from emergence.storage.archive import RecordKey, Spool, SpoolError
 from emergence.storage.database import Database
 from emergence.storage.delivery import ArchiveDelivery, ArchiveStatus
 from emergence.storage.models import archive_outbox
+from emergence.storage.repositories import ArchiveReference
 from emergence.telemetry.logging import Redactor
 
 
@@ -44,6 +46,100 @@ async def states(db: Database) -> dict[str, str]:
     async with db.session() as session:
         rows = await session.execute(select(archive_outbox))
         return {row.record_id: row.state for row in rows}
+
+
+@pytest.mark.anyio
+async def test_reclaimed_records_are_trusted_only_in_their_archive_destination(
+    migrated_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, mount, replacement = tmp_path / "spool", tmp_path / "nas", tmp_path / "replacement"
+    await AsyncPath(mount).mkdir()
+    await AsyncPath(replacement).mkdir()
+    mounted(monkeypatch, mount)
+    ref: ArchiveReference
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        ref = await spool.publish(RecordKey("request", "output"), "durable history")
+        original = await spool.read(ref)
+        await run_until(ArchiveDelivery(spool, db), "healthy")
+        assert await states(db) == {ref.record_id: "archived"}
+        assert (await spool.stats()).records == 0
+
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor())  # Archiving disabled after the acknowledgement.
+        with pytest.raises(SpoolError, match="archive_destination_changed"):
+            await spool.recover()
+
+    mounted(monkeypatch, replacement)
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=replacement)
+        with pytest.raises(SpoolError, match="archive_destination_changed"):
+            await spool.recover()  # A different mounted directory never received the record.
+        copy = AsyncPath(replacement / ref.record_id)
+        await copy.write_bytes(original)
+        await copy.chmod(0o400)  # Relocating the complete archive keeps the acknowledgements.
+        await spool.recover()
+        assert await spool.read(ref) == original
+
+
+@pytest.mark.anyio
+async def test_damaged_witness_refuses_recovery_until_the_archive_is_restored(
+    migrated_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, mount = tmp_path / "spool", tmp_path / "nas"
+    await AsyncPath(mount).mkdir()
+    mounted(monkeypatch, mount)
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        ref = await spool.publish(RecordKey("request", "output"), "durable history")
+        original = await spool.read(ref)
+        await run_until(ArchiveDelivery(spool, db), "healthy")
+        assert (await spool.stats()).records == 0
+
+    witness = AsyncPath(mount / ref.record_id)
+    for content, refused in ((b"x" * len(original), True), (original, False)):
+        await witness.chmod(0o600)
+        await witness.write_bytes(content)
+        await witness.chmod(0o400)
+        async with Database(migrated_path) as db:
+            spool = Spool(local, db, Redactor(), archive_path=mount)
+            if refused:
+                with pytest.raises(SpoolError, match="archive_destination_changed"):
+                    await spool.recover()
+            else:
+                await spool.recover()
+                assert await spool.read(ref) == original
+
+
+@pytest.mark.anyio
+async def test_lost_local_spool_is_provisioned_while_the_archive_holds_the_witness(
+    migrated_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, mount = tmp_path / "spool", tmp_path / "nas"
+    await AsyncPath(mount).mkdir()
+    mounted(monkeypatch, mount)
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        ref = await spool.publish(RecordKey("request", "input"), "durable history")
+        original = await spool.read(ref)
+        await run_until(ArchiveDelivery(spool, db), "healthy")
+        assert (await spool.stats()).records == 0
+    await AsyncPath(local).rmdir()
+    # A new process owns no pinned directory identity.
+    monkeypatch.setattr(archive, "_DIRECTORY_USAGE", WeakValueDictionary[Path, object]())
+
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        await spool.recover()
+        assert await spool.read(ref) == original
+
+    await AsyncPath(mount).rename(tmp_path / "unplugged")
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        # An absent mount path is an outage, not evidence of a different archive.
+        await spool.recover()
+        with pytest.raises(OSError):
+            await spool.read(ref)
 
 
 @pytest.mark.anyio

@@ -24,7 +24,7 @@ from .archive import Spool, SpoolError
 from .database import Database
 from .gateway_state import request_capacity
 from .models import archive_outbox, archive_references, request_events
-from .repositories import ArchiveReference
+from .repositories import ArchiveReference, bind_archive_destination
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 _IO_TIMEOUT: Final = 5
@@ -112,7 +112,11 @@ class MountedArchive:
                         os.mkdir(part, 0o700, dir_fd=fd)
                     # Also persist a child left by an interrupted earlier mkdir.
                     os.fsync(fd)
-                fd = os.open(part, _DIRECTORY, dir_fd=fd)
+                try:
+                    fd = os.open(part, _DIRECTORY, dir_fd=fd)
+                except FileNotFoundError:
+                    # The mount is present; the configured archive directory is not.
+                    raise SpoolError("archive_directory_absent") from None
                 stack.callback(os.close, fd)
                 if _mount_id(fd) != mount_id or os.path.samestat(os.fstat(fd), local):
                     raise SpoolError("unsafe_archive_path")
@@ -149,6 +153,27 @@ class MountedArchive:
         try:
             with fail_after(_IO_TIMEOUT):
                 return await self.io(self._read, ref)
+        except TimeoutError:
+            raise SpoolError("archive_io_timeout") from None
+
+    def _holds(self, ref: ArchiveReference) -> bool:
+        # Errors from directory() mean the destination is unreachable or unsafe.
+        with self.directory(create=False) as fd:
+            try:
+                self._verified(fd, ref, sync=False)
+            except FileNotFoundError:
+                return False
+            except SpoolError as error:
+                if error.code != "archive_checksum_mismatch":
+                    raise
+                return False
+        return True
+
+    async def holds(self, ref: ArchiveReference) -> bool:
+        """Whether this destination holds a verified copy; an unreachable destination raises."""
+        try:
+            with fail_after(_IO_TIMEOUT):
+                return await self.io(self._holds, ref)
         except TimeoutError:
             raise SpoolError("archive_io_timeout") from None
 
@@ -258,6 +283,8 @@ class ArchiveDelivery:
                     .where(archive_outbox.c.record_id == ref.record_id)
                     .values(state="archived")
                 )
+                # The first acknowledgement also binds later trust to this destination.
+                await bind_archive_destination(session, ref)
             await self._reclaim(ref)
         if pending:
             return True

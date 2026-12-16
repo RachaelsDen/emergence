@@ -16,7 +16,6 @@ from sqlalchemy import (
 from .models import providers, requests
 
 metadata: Final = MetaData()
-SCHEMA_HEAD: Final = "0002_gateway_state"
 
 request_capacity: Final = Table(
     "request_capacity",

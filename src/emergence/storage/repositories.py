@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from emergence.config import ConfigurationError, ProviderKind, Settings
 
+from .archive_state import archive_destination
 from .database import Database
 from .gateway_state import provider_accounts
 from .models import archive_outbox, archive_references, models, providers
@@ -52,6 +53,30 @@ async def register_archive_reference(session: AsyncSession, reference: ArchiveRe
     await session.execute(
         insert(archive_outbox).values(record_id=reference.record_id).on_conflict_do_nothing()
     )
+
+
+async def archive_witness(session: AsyncSession) -> ArchiveReference | None:
+    """The record proving which archive destination holds acknowledged records."""
+    row = (
+        await session.execute(
+            select(archive_destination).where(archive_destination.c.singleton == 1)
+        )
+    ).one_or_none()
+    return None if row is None else ArchiveReference(row.record_id, row.checksum, row.size_bytes)
+
+
+async def bind_archive_destination(session: AsyncSession, reference: ArchiveReference) -> None:
+    """Append the first acknowledged record once; require Database.write()."""
+    # Upserts still fire the append-only insert trigger, so check before appending.
+    if await archive_witness(session) is None:
+        await session.execute(
+            append(archive_destination).values(
+                singleton=1,
+                record_id=reference.record_id,
+                checksum=reference.checksum,
+                size_bytes=reference.size_bytes,
+            )
+        )
 
 
 async def ensure_catalog(database: Database, settings: Settings) -> None:
