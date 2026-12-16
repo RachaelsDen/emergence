@@ -35,6 +35,8 @@ packages = ["src/emergence"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+# Agent tooling checked out beside the project is not project code.
+extend-exclude = ["_bmad"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "C4", "SIM"]
