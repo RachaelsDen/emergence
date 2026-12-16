@@ -93,6 +93,8 @@ The examples are candidates, not tested account settings.
 - **Z.ai:** match the coding-plan credential to its coding-plan inference
   endpoint; do not substitute a PAYG key or endpoint. Quota is separate from
   inference; the undocumented quota interpretation remains experimental.
+  Reporting projects only the `TOKENS_LIMIT` and `TIME_LIMIT` categories;
+  any other category stays in the archived raw evidence.
 - **MiniMax:** verify that the configured compatible base accepts the
   coding-plan key in the intended region; do not silently switch to PAYG.
   Verify its quota response separately. The adapter treats reasoning as

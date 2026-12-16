@@ -12,7 +12,7 @@ from .schemas import ReportingError, ReportingIssue
 type WireValue = str | int | Decimal | bool | None | list[WireValue] | dict[str, WireValue]
 type WireObject = dict[str, WireValue]
 type Counter = Annotated[StrictInt, Field(ge=0)]
-_ZAI_CATEGORIES: Final = frozenset({"TOKENS_LIMIT", "TIME_LIMIT"})
+ZAI_CATEGORIES: Final = frozenset({"TOKENS_LIMIT", "TIME_LIMIT"})
 _MAX_JSON_DEPTH: Final = 64
 
 
@@ -87,7 +87,7 @@ def parse_zai(body: WireObject) -> tuple[tuple[str, Decimal | None], ...]:
     ambiguous: set[str] = set()
     for entry in limits:
         category = entry.get("type") if isinstance(entry, dict) else None
-        if not isinstance(category, str) or category not in _ZAI_CATEGORIES:
+        if not isinstance(category, str) or category not in ZAI_CATEGORIES:
             continue
         try:
             row = _ZaiLimit.model_validate(entry)

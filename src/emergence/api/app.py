@@ -172,6 +172,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def database_error(_request: Request, _error: SQLAlchemyError) -> JSONResponse:
         return JSONResponse(status_code=503, content={"error": "local_storage_unavailable"})
 
+    @app.exception_handler(OSError)
+    async def storage_error(_request: Request, _error: OSError) -> JSONResponse:
+        # A failing spool or archive syscall carries no detail safe to return.
+        return JSONResponse(status_code=503, content={"error": "local_storage_unavailable"})
+
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"error": "invalid_request"})

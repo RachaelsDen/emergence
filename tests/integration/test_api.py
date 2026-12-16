@@ -1,5 +1,6 @@
 """Authenticated HTTP boundaries over real migrated storage and provider transport."""
 
+import errno
 from collections.abc import AsyncGenerator
 from functools import partial
 from pathlib import Path
@@ -15,6 +16,7 @@ from test_migrations import migrated_path as migrated_path
 
 from emergence.api.app import create_app
 from emergence.config import ConfigurationError
+from emergence.storage.archive import Spool, SpoolStats
 
 OPERATOR: Final = "api-operator-synthetic-aaaaaaaaaaaaaaaa"
 READER: Final = "api-reader-synthetic-bbbbbbbbbbbbbbbb"
@@ -235,4 +237,20 @@ async def test_disabled_provider_budget_operations_are_rejected(
     )
     assert response.status_code == 404
     assert JSON_OBJECT.validate_json(response.content)["error"] == "provider_not_found"
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_storage_syscall_failures_on_the_request_path_are_sanitized(
+    api: tuple[AsyncClient, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, calls = api
+
+    def fail(self: Spool) -> SpoolStats:
+        raise OSError(errno.EIO, "private diagnostic")
+
+    monkeypatch.setattr(Spool, "_stats", fail)
+    response = await client.get("/api/v1/resources")
+    assert response.status_code == 503
+    assert response.content == b'{"error":"local_storage_unavailable"}'
     assert calls == []

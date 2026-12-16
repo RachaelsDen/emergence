@@ -164,6 +164,25 @@ async def test_zai_only_persists_known_categories_and_keeps_raw_evidence(
         assert len(rows) == 2
         raw_record = migrated_path.parent / "report-spool" / rows[0].raw_archive_record_id
         assert b'"FUTURE_COUNTER"' in raw_record.read_bytes()
+        # A category persisted before the allowlist is retired, not stale forever.
+        async with db.write() as session:
+            await session.execute(
+                quota_observations.insert().values(
+                    provider_id="p",
+                    resource="FUTURE_COUNTER",
+                    unit="percent",
+                    usage_percent=Decimal(60),
+                    observed_at=_NOW.isoformat(),
+                    fresh_until=(_NOW + timedelta(seconds=10)).isoformat(),
+                    source="reporting:zai",
+                    confidence="undocumented_schema",
+                    status="experimental",
+                )
+            )
+        assert {item.resource for item in await monitor.latest()} == {
+            "TOKENS_LIMIT",
+            "TIME_LIMIT",
+        }
 
 
 @pytest.mark.anyio

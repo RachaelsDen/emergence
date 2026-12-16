@@ -19,7 +19,7 @@ from emergence.storage.database import Database
 from emergence.storage.models import archive_references, quota_observations, usage_transactions
 from emergence.storage.repositories import ArchiveReference
 
-from .reporting_parsers import WireValue
+from .reporting_parsers import ZAI_CATEGORIES, WireValue
 from .schemas import QuotaObservation, ReportingIssue, Window
 
 
@@ -232,6 +232,7 @@ class ReportingStore:
         quota = quota_observations.c
         archive = archive_references.c
         enabled = tuple(name for name, provider in settings.providers.items() if provider.enabled)
+        # Categories persisted before the Z.ai allowlist are retired, not stale forever.
         ranked = (
             select(
                 quota_observations,
@@ -247,7 +248,12 @@ class ReportingStore:
                 )
                 .label("rank"),
             )
-            .where(quota.provider_id.in_(enabled))
+            .where(
+                quota.provider_id.in_(enabled),
+                (quota.source != "reporting:zai")
+                | (quota.status == "unavailable")
+                | quota.resource.in_(sorted(ZAI_CATEGORIES)),
+            )
             .subquery()
         )
         query = (

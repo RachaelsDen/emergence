@@ -173,7 +173,10 @@ class Gateway:
                 claim_request_id=request_id,
             )
         except (SpoolError, OSError, SQLAlchemyError):
-            await self.outcomes.fail_before_dispatch(request_id, "input_archive_failed")
+            # If the writer is also unavailable, an idempotent replay can fail the
+            # abandoned admission once storage recovers.
+            with suppress(SQLAlchemyError):
+                await self.outcomes.fail_before_dispatch(request_id, "input_archive_failed")
             raise GatewayError("input_archive_failed", request_id=request_id) from None
         try:
             async with self.database.write() as session:
