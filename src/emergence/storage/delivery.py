@@ -24,7 +24,11 @@ from .archive import Spool, SpoolError
 from .database import Database
 from .gateway_state import request_capacity
 from .models import archive_outbox, archive_references, request_events
-from .repositories import ArchiveReference, bind_archive_destination
+from .repositories import (
+    ArchiveReference,
+    archive_witness,
+    bind_archive_destination,
+)
 
 _DIRECTORY: Final = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 _IO_TIMEOUT: Final = 5
@@ -235,6 +239,8 @@ class ArchiveDelivery:
         self._status = ArchiveStatus(
             spool.archive is not None, "disabled" if spool.archive is None else "pending"
         )
+        # Set once the reachable destination is proven to hold acknowledged records.
+        self._witness_held = False
 
     async def status(self) -> ArchiveStatus:
         if self.spool.archive is not None and self.spool.archive.overdue:
@@ -253,6 +259,8 @@ class ArchiveDelivery:
                     continue
             except SpoolError as error:
                 self._status = ArchiveStatus(True, "unavailable", error.code)
+                # The destination may change while it cannot be checked.
+                self._witness_held = False
             except OSError as error:
                 code = {
                     errno.EROFS: "archive_read_only",
@@ -260,9 +268,21 @@ class ArchiveDelivery:
                     errno.EDQUOT: "archive_full",
                 }.get(error.errno or 0, "archive_io_error")
                 self._status = ArchiveStatus(True, "unavailable", code)
+                self._witness_held = False
             except SQLAlchemyError:
                 self._status = ArchiveStatus(True, "unavailable", "archive_database_error")
+                self._witness_held = False
             await sleep(_POLL)
+
+    async def _require_witness(
+        self, archive: MountedArchive, witness: ArchiveReference | None, *, always: bool
+    ) -> None:
+        """Fail closed on a reachable destination that lacks records acknowledged earlier."""
+        if witness is None or (self._witness_held and not always):
+            return
+        if not await archive.holds(witness):
+            raise SpoolError("archive_destination_changed")
+        self._witness_held = True
 
     async def _deliver(self, archive: MountedArchive) -> bool:
         joined = select(archive_references).join(archive_outbox)
@@ -274,6 +294,10 @@ class ArchiveDelivery:
                     .limit(32)
                 )
             ).all()
+            witness = await archive_witness(session)
+        # Startup defers this check during an outage, so a share mounted afterwards
+        # may not be the one that received the earlier acknowledgements.
+        await self._require_witness(archive, witness, always=bool(pending))
         for row in pending:
             ref = ArchiveReference(row.record_id, row.checksum, row.size_bytes)
             await archive.io(archive.publish, ref, await self.spool.read_local(ref))
@@ -303,6 +327,7 @@ class ArchiveDelivery:
                     )
                 ).all()
                 reclaimable = [r for r in rows if not await _pinned(session, r.record_id)]
+            await self._require_witness(archive, witness, always=bool(reclaimable))
             for row in reclaimable:
                 ref = ArchiveReference(row.record_id, row.checksum, row.size_bytes)
                 await archive.io(archive.publish, ref, await self.spool.read_local(ref))

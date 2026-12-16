@@ -143,6 +143,47 @@ async def test_lost_local_spool_is_provisioned_while_the_archive_holds_the_witne
 
 
 @pytest.mark.anyio
+async def test_delivery_rechecks_the_witness_after_a_deferred_startup(
+    migrated_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, mount, unplugged = tmp_path / "spool", tmp_path / "nas", tmp_path / "unplugged"
+    await AsyncPath(mount).mkdir()
+    mounted(monkeypatch, mount)
+    acknowledged, later = RecordKey("request", "input"), RecordKey("report", "fixture")
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        await spool.publish(acknowledged, "acknowledged history")
+        await run_until(ArchiveDelivery(spool, db), "healthy")
+        pending = await spool.publish(later, "still local")
+        original = await spool.read(pending)
+
+    # The mount is absent at startup, then a different empty share appears there.
+    monkeypatch.undo()
+    await AsyncPath(mount).rename(unplugged)
+    await AsyncPath(mount).mkdir()
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        await spool.recover()
+        mounted(monkeypatch, mount)
+        worker = ArchiveDelivery(spool, db)
+        status = await run_until(worker, "unavailable")
+        assert status.last_error == "archive_destination_changed"
+        assert await states(db) == {acknowledged.record_id: "archived", later.record_id: "pending"}
+        assert [p.name async for p in AsyncPath(mount).iterdir()] == []
+        assert await spool.read(pending) == original and (await spool.stats()).records == 1
+
+        # The original share returns; delivery resumes without operator action.
+    await AsyncPath(mount).rmdir()
+    await AsyncPath(unplugged).rename(mount)
+    async with Database(migrated_path) as db:
+        spool = Spool(local, db, Redactor(), archive_path=mount)
+        await spool.recover()
+        await run_until(ArchiveDelivery(spool, db), "healthy")
+        assert await states(db) == {acknowledged.record_id: "archived", later.record_id: "archived"}
+        assert await spool.read(pending) == original
+
+
+@pytest.mark.anyio
 async def test_unmounted_writable_directory_never_receives_bytes_and_remount_recovers(
     migrated_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

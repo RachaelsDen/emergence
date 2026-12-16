@@ -253,9 +253,12 @@ only while the configured archive still holds a verified copy of that witness.
 If archiving is disabled, `archive_path` names a directory that never received
 the records, or the witness is missing or damaged there, recovery refuses with
 `archive_destination_changed` and readiness stays false; the logged line names
-the witness record to look for. An unreachable mount
-defers the check rather than failing startup. To move an archive, copy its
-complete contents to the new mounted directory before changing `archive_path`.
+the witness record to look for. An unreachable mount defers the check rather
+than failing startup; delivery repeats it once the mount is reachable and
+before it publishes, acknowledges or reclaims anything, so a different share
+mounted afterwards is reported as `archive_destination_changed`. To move an
+archive, copy its complete contents to the new mounted directory before
+changing `archive_path`.
 
 Use authenticated `/api/v1/resources` for observations, spool size/pressure,
 and archive state even when `metrics_enabled: false`. With metrics enabled,
