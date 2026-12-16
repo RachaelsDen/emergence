@@ -38,7 +38,7 @@ the token or an asserted user identity.
 | Operator | `GET /api/v1/inference/{request_id}` | `inference status`; service-issued ID |
 | Operator | `POST /api/v1/inference/{request_id}/resolution` | `inference resolve`; audited outcome when unresolved |
 | Operator | `POST /api/v1/providers/{provider}/exhaustion/resolution` | HTTP only; independently confirmed recovery from the current inference denial |
-| Operator | `GET /api/v1/providers/{provider}/exhaustion/resolution` | Retrieve the current recovery observation ID, even after it expires |
+| Operator | `GET /api/v1/providers/{provider}/exhaustion/resolution` | HTTP only; retrieve the current recovery observation ID, even after it expires |
 | Operator | `POST /api/v1/budgets/adjustments` | `budgets adjust`; audited adjustment to the current period |
 
 Use configured provider names and model **aliases**, not the upstream IDs.
@@ -46,7 +46,12 @@ Provider names must be a single URL-safe segment: use letters, digits, `-`,
 `_`, `~`, and `.`, with no leading dot.
 In inference `raw_response` and `raw_usage`, fractional or exponent-form JSON
 numbers are preserved as decimal strings to retain their exact digits.
-Normalized token counts remain integers.
+Normalized token counts remain integers. A provider response with repeated
+JSON members is kept as redacted JSON text rather than an object, so both
+members survive as evidence.
+Any request body with a repeated JSON member is refused with
+`422 duplicate_json_member` before the operation runs. A filesystem failure
+during a request returns `503 local_storage_unavailable`.
 Budget reads and adjustments require an enabled provider; unknown or disabled
 provider names return `404`.
 Usage filters are `provider`, `model`, `start` (inclusive), `end` (exclusive),
@@ -103,6 +108,10 @@ the service ID is known; if explicitly necessary to recover the result using
 the same request, reuse the original key **and identical body**. A different
 key can dispatch and charge again; a changed body with the original key is
 not a valid replay. Do not blindly retry a write after an uncertain outcome.
+If local storage fails while the service is admitting a request or recording
+its dispatch, retry with the original key or restart the service. Either one
+fails the abandoned request and releases its hold and concurrency slot; until
+then the request counts against the provider's `concurrency`.
 
 ## Audited writes
 
