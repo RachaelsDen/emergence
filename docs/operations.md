@@ -183,6 +183,8 @@ cannot offer fresh capacity. Neither policy turns
 unknown observations into zero or unlimited capacity. Check freshness,
 confidence, scope and available provenance in `/api/v1/resources`.
 `stale_after_seconds` must be between 1 and 31,622,400 seconds (366 days).
+`poll_interval_seconds` must likewise be finite and at most 366 days; keep it
+below `stale_after_seconds` so a fresh observation replaces each expiring one.
 Known USD capacity includes local commitments not covered by its snapshot,
 including an earlier call still in flight when that snapshot was observed.
 

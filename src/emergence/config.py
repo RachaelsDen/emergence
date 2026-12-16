@@ -17,7 +17,6 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
-    ValidationError,
     field_validator,
     model_validator,
 )
@@ -46,11 +45,11 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         if node not in self._checked:
             self._checked.add(node)
             seen: set[Hashable] = set()
-            merge_key = object()
             for key_node, _ in node.value:
                 key: object
                 if key_node.tag == "tag:yaml.org,2002:merge":
-                    key = merge_key
+                    # SafeLoader merges repeated << keys; each names different sources.
+                    continue
                 elif isinstance(key_node, ScalarNode) and key_node.tag == "tag:yaml.org,2002:value":
                     key = key_node.value
                 else:
@@ -133,7 +132,9 @@ class ProviderConfig(SafeModel):
     concurrency: PositiveInt = 1
     timeout_seconds: Annotated[float, Field(gt=0, le=300)] = 30
     response_limit_bytes: PositiveInt = 4 * 1024 * 1024
-    poll_interval_seconds: Annotated[float, Field(gt=0)] = 300
+    poll_interval_seconds: Annotated[
+        float, Field(gt=0, le=366 * 24 * 60 * 60, allow_inf_nan=False)
+    ] = 300
     stale_after_seconds: Annotated[int, Field(gt=0, le=366 * 24 * 60 * 60)] = 900
     monthly_budget: Annotated[
         Decimal, Field(ge=MONTHLY_BUDGET_USD, le=MONTHLY_BUDGET_USD, allow_inf_nan=False)
@@ -287,5 +288,6 @@ def load_settings(path: Path | None = None) -> Settings:
             return Settings()
         parsed = yaml.load(selected.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
         return Settings.model_validate(parsed)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValidationError):
+    except (OSError, yaml.YAMLError, ValueError, RecursionError):
+        # Includes decoding, validation and unconstructable scalar failures.
         raise ConfigurationError("configuration_invalid") from None

@@ -408,6 +408,78 @@ def test_reporting_freshness_is_bounded(seconds: int, accepted: bool) -> None:
             ProviderConfig.model_validate(values)
 
 
+@pytest.mark.parametrize(
+    ("interval", "accepted"),
+    [
+        (0.5, True),
+        (300.0, True),
+        (31622400.0, True),
+        (0, False),
+        (-1, False),
+        (31622401.0, False),
+        (float("inf"), False),
+        (float("-inf"), False),
+        (float("nan"), False),
+    ],
+)
+def test_polling_interval_is_finite_and_bounded(interval: float, accepted: bool) -> None:
+    values = {
+        "kind": "openai",
+        "quota_policy": "local_limits_only",
+        "base_url": "https://fixture.invalid/v1",
+        "poll_interval_seconds": interval,
+    }
+    if accepted:
+        assert ProviderConfig.model_validate(values).poll_interval_seconds == interval
+    else:
+        with pytest.raises(ValidationError):
+            ProviderConfig.model_validate(values)
+
+
+def test_loader_merges_repeated_yaml_merge_keys(tmp_path: Path) -> None:
+    config = tmp_path / "merge.yaml"
+    config.write_text(
+        "providers:\n"
+        "  base: &base\n"
+        "    kind: zai\n"
+        "    quota_policy: local_limits_only\n"
+        "    base_url: https://base.invalid/v1\n"
+        "  tuned: &tuned\n"
+        "    kind: zai\n"
+        "    quota_policy: local_limits_only\n"
+        "    base_url: https://tuned.invalid/v1\n"
+        "    concurrency: 3\n"
+        "  merged:\n"
+        "    <<: *base\n"
+        "    <<: *tuned\n",
+        encoding="utf-8",
+    )
+    merged = load_settings(config).providers["merged"]
+    assert (merged.kind, merged.concurrency) == (ProviderKind.ZAI, 3)
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "spool_path: 2026-13-45\n",
+        "prices: " + "[" * 5000 + "]" * 5000 + "\n",
+        "providers:\n"
+        "  p:\n"
+        "    kind: zai\n"
+        "    quota_policy: local_limits_only\n"
+        "    base_url: https://fixture.invalid/v1\n"
+        "    poll_interval_seconds: .inf\n",
+    ],
+    ids=["invalid-timestamp", "deep-nesting", "non-finite-interval"],
+)
+def test_loader_sanitizes_unloadable_documents(tmp_path: Path, document: str) -> None:
+    config = tmp_path / "unloadable.yaml"
+    config.write_text(document, encoding="utf-8")
+    with pytest.raises(ConfigurationError) as caught:
+        load_settings(config)
+    assert caught.value.code == "configuration_invalid"
+
+
 @pytest.mark.parametrize("opening", ["0", "99.99", "150"])
 def test_monthly_opening_changes_require_audited_adjustments(opening: str) -> None:
     with pytest.raises(ValidationError):
