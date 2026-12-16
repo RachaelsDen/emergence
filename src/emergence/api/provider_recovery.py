@@ -17,7 +17,14 @@ from emergence.storage.archive import RecordKey
 from emergence.storage.models import audit_events, quota_observations
 from emergence.telemetry.logging import Redactor
 
-from .dependencies import ERROR_DESCRIPTIONS, Authorization, ErrorResponse, Identity, Services
+from .dependencies import (
+    ERROR_DESCRIPTIONS,
+    Authorization,
+    ErrorResponse,
+    Identity,
+    Services,
+    unique_json_body,
+)
 
 
 class ExhaustionResolution(SafeModel):
@@ -145,6 +152,7 @@ def install_provider_recovery(
         provider: str,
         body: ExhaustionResolution,
         identity: Annotated[Identity, Depends(auth.operator)],
+        _body: Annotated[None, Depends(unique_json_body)],
     ) -> ExhaustionRecovery:
         config = recovery_config(provider)
         gateway = services().gateway

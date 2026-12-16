@@ -35,7 +35,14 @@ from emergence.telemetry.metrics import (
     storage_status,
 )
 
-from .dependencies import ERROR_DESCRIPTIONS, Authorization, ErrorResponse, Identity, Services
+from .dependencies import (
+    ERROR_DESCRIPTIONS,
+    Authorization,
+    ErrorResponse,
+    Identity,
+    Services,
+    unique_json_body,
+)
 
 
 def _money(value: JsonValue) -> Decimal:
@@ -283,6 +290,7 @@ def install_routes(app: FastAPI, settings: Settings, services: Callable[[], Serv
         body: InferenceRequest,
         identity: Annotated[Identity, Depends(auth.operator)],
         idempotency_key: Annotated[str, Header(min_length=1, max_length=256)],
+        _body: Annotated[None, Depends(unique_json_body)],
     ) -> GatewayResult:
         now = monotonic()
         while inference_times and inference_times[0] <= now - 60:
@@ -313,6 +321,7 @@ def install_routes(app: FastAPI, settings: Settings, services: Callable[[], Serv
         request_id: str,
         body: Resolution,
         identity: Annotated[Identity, Depends(auth.operator)],
+        _body: Annotated[None, Depends(unique_json_body)],
     ) -> GatewayResult:
         return await services().gateway.resolve(
             request_id, body.amount, body.reason, identity.actor

@@ -77,3 +77,53 @@ async def test_adjustment_requires_a_bounded_visible_operation_key(
     )
     assert response.status_code == 422
     assert JSON_OBJECT.validate_json(response.content)["error"] == "invalid_request"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/api/v1/budgets/adjustments",
+            b'{"provider":"p","amount":"1","amount":"100","kind":"grant","reason":"duplicate"}',
+        ),
+        (
+            "/api/v1/inference",
+            b'{"provider":"p","model":"m","messages":[{"role":"user","content":"hi"}],'
+            b'"max_output_tokens":5,"max_output_tokens":9}',
+        ),
+        (
+            "/api/v1/inference/unresolved/resolution",
+            b'{"amount":"1","amount":"100","reason":"duplicate"}',
+        ),
+        (
+            "/api/v1/providers/p/exhaustion/resolution",
+            b'{"request_id":"first","request_id":"second","observation_id":1,"reason":"duplicate"}',
+        ),
+    ],
+)
+async def test_duplicate_members_are_rejected_before_the_operation_runs(
+    api: tuple[AsyncClient, list[str]], path: str, body: bytes
+) -> None:
+    client, calls = api
+    response = await client.post(path, content=body, headers={"Idempotency-Key": "duplicate"})
+    assert response.status_code == 422
+    assert JSON_OBJECT.validate_json(response.content)["error"] == "duplicate_json_member"
+    assert calls == []
+    budgets = JSON_OBJECT.validate_json((await client.get("/api/v1/budgets")).content)["budgets"]
+    assert isinstance(budgets, list) and isinstance(budgets[0], dict)
+    assert budgets[0]["adjustments"] == "0" and budgets[0]["reserved"] == "0"
+
+
+@pytest.mark.anyio
+async def test_authentication_precedes_the_duplicate_member_check(
+    api: tuple[AsyncClient, list[str]],
+) -> None:
+    client, _ = api
+    response = await client.post(
+        "/api/v1/budgets/adjustments",
+        content=b'{"provider":"p","amount":"1","amount":"100","kind":"grant","reason":"duplicate"}',
+        headers={"Idempotency-Key": "duplicate", "Authorization": ""},
+    )
+    assert response.status_code == 401
+    assert JSON_OBJECT.validate_json(response.content)["error"] == "unauthorized"

@@ -1,17 +1,19 @@
 """Typed service access, credential roles, and bounded HTTP request bodies."""
 
+import json
 from dataclasses import dataclass
 from hmac import compare_digest
 from typing import Annotated, Final, Literal
 
 from anyio import fail_after
-from fastapi import HTTPException, Security
+from fastapi import HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from emergence.config import ConfigurationError, SafeModel, Settings
 from emergence.inference.gateway import Gateway
+from emergence.providers.base import DuplicateMember, unique_members
 from emergence.resources.quota_polling import QuotaMonitor
 from emergence.storage.delivery import ArchiveDelivery
 
@@ -99,6 +101,17 @@ class Authorization:
         if identity.actor != "operator":
             raise HTTPException(403, "operator_required")
         return identity
+
+
+async def unique_json_body(request: Request) -> None:
+    """Reject repeated members before FastAPI collapses them into one value."""
+    try:
+        json.loads(await request.body(), object_pairs_hook=unique_members)
+    except DuplicateMember:
+        raise HTTPException(422, "duplicate_json_member") from None
+    except (ValueError, RecursionError):
+        # Malformed JSON keeps FastAPI's own sanitized validation response.
+        pass
 
 
 class RequestBodyLimit:

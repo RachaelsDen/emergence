@@ -8,7 +8,14 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from emergence.config import Settings
 from emergence.resources.budgets import AdjustmentReceipt
 
-from .dependencies import ERROR_DESCRIPTIONS, Authorization, ErrorResponse, Identity, Services
+from .dependencies import (
+    ERROR_DESCRIPTIONS,
+    Authorization,
+    ErrorResponse,
+    Identity,
+    Services,
+    unique_json_body,
+)
 from .routes import Adjustment
 
 
@@ -31,6 +38,7 @@ def install_budget_adjustments(
         idempotency_key: Annotated[
             str, Header(alias="Idempotency-Key", pattern=r"^[\x21-\x7e]{1,128}$")
         ],
+        _body: Annotated[None, Depends(unique_json_body)],
     ) -> AdjustmentReceipt:
         if (config := settings.providers.get(body.provider)) is None or not config.enabled:
             raise HTTPException(404, "provider_not_found")
