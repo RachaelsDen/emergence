@@ -347,6 +347,91 @@ async def test_nonidentity_response_is_rejected_without_reading_body(encoding: s
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    ("status", "code", "ambiguous"),
+    [
+        (429, "provider_rejected", False),
+        (500, "provider_response_encoding_unsupported", True),
+    ],
+)
+async def test_encoded_response_keeps_the_rejection_meaning_of_its_status(
+    status: int, code: str, ambiguous: bool
+) -> None:
+    class UnreadableBody(httpx.AsyncByteStream):
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            raise AssertionError("the encoded stream must not be read")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                status, headers={"Content-Encoding": "gzip"}, stream=UnreadableBody()
+            )
+        )
+    ) as client:
+        with pytest.raises(ProviderFailure, match=code) as caught:
+            await Registry(configured(ProviderKind.ZAI), client).get("provider").infer(request())
+    assert caught.value.ambiguous is ambiguous and caught.value.status_code == status
+
+
+@pytest.mark.anyio
+async def test_chunked_response_is_read_from_the_stream_and_normalized() -> None:
+    body = FIXTURE.read_bytes()
+
+    class ChunkedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for index in range(0, len(body), 7):
+                yield body[index : index + 7]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=ChunkedBody()))
+    ) as client:
+        result = (
+            await Registry(configured(ProviderKind.ZAI), client).get("provider").infer(request())
+        )
+    assert result.content == "fixture answer"
+    assert result.usage.input_tokens == 24 and result.usage.output_tokens == 7
+    assert result.raw_usage == {
+        "prompt_tokens": 24,
+        "completion_tokens": 7,
+        "total_tokens": 31,
+        "prompt_tokens_details": {"cached_tokens": 9},
+        "completion_tokens_details": {"reasoning_tokens": 2},
+        "vendor_detail": "preserved",
+    }
+
+
+@pytest.mark.anyio
+async def test_chunked_response_stops_at_the_byte_limit_mid_stream() -> None:
+    pulls = 0
+
+    class ChunkedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal pulls
+            for _ in range(3):
+                pulls += 1
+                yield b"x" * 16
+            raise AssertionError("must stop at the first chunk exceeding the remaining budget")
+
+    base = configured(ProviderKind.ZAI)
+    settings = base.model_copy(
+        update={
+            "providers": {
+                "provider": base.providers["provider"].model_copy(
+                    update={"response_limit_bytes": 40}
+                )
+            }
+        }
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=ChunkedBody()))
+    ) as client:
+        with pytest.raises(ProviderFailure, match="provider_response_too_large") as caught:
+            await Registry(settings, client).get("provider").infer(request())
+    assert caught.value.ambiguous and caught.value.raw_response == "x" * 40
+    assert pulls == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     ("status", "body"),
     [
         (200, b'{"usage":{},"usage":null}'),

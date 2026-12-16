@@ -1,6 +1,7 @@
 """Chat-completion transport shared only where the wire protocol is compatible."""
 
 import json
+from typing import Final
 
 import httpx
 from anyio import fail_after
@@ -15,15 +16,18 @@ from .contracts import Provider as Provider
 from .contracts import ProviderFailure as ProviderFailure
 from .wire import Completion
 
+# Statuses that are known not to be a successful inference, whatever the body says.
+_REJECTED: Final = frozenset({400, 401, 403, 404, 422, 429})
 
-class _DuplicateMember(ValueError):
+
+class DuplicateMember(ValueError):
     pass
 
 
-def _unique_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+def unique_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
     members = dict(pairs)
     if len(members) != len(pairs):
-        raise _DuplicateMember
+        raise DuplicateMember
     return members
 
 
@@ -190,11 +194,17 @@ class ChatAdapter:
                     timeout=self.config.timeout_seconds,
                     follow_redirects=False,
                 ) as response:
+                    status_code = response.status_code
                     if response.headers.get("content-encoding", "identity").strip().lower() != (
                         "identity"
                     ):
+                        if status_code in _REJECTED:
+                            # A known rejection is final even when its body cannot be read.
+                            raise ProviderFailure("provider_rejected", status_code=status_code)
                         raise ProviderFailure(
-                            "provider_response_encoding_unsupported", ambiguous=True
+                            "provider_response_encoding_unsupported",
+                            ambiguous=True,
+                            status_code=status_code,
                         )
 
                     def append(chunk: bytes) -> None:
@@ -216,7 +226,6 @@ class ChatAdapter:
                         async for chunk in response.aiter_raw():
                             append(chunk)
                     content = bytes(body)
-                    status_code = response.status_code
         except (TimeoutError, httpx.RequestError):
             raise ProviderFailure(
                 "provider_transport_error",
@@ -228,14 +237,14 @@ class ChatAdapter:
             # The JSON archive represents decimal tokens as their exact original text.
             parsed: JsonValue = json.loads(
                 content,
-                object_pairs_hook=_unique_members,
+                object_pairs_hook=unique_members,
                 parse_float=str,
                 parse_constant=_reject_nonfinite,
             )
             # Keep actual JSON types for schema validation, not the evidence strings.
             wire = self._redactor.value(TypeAdapter(JsonValue).validate_json(content))
             raw = self._redactor.value(parsed)
-        except _DuplicateMember:
+        except DuplicateMember:
             # Preserve both members as redacted text, not a collapsed object.
             raise ProviderFailure(
                 "provider_schema_error",
@@ -250,7 +259,7 @@ class ChatAdapter:
             # other errors are conservative because providers can fail after work.
             raise ProviderFailure(
                 "provider_rejected",
-                ambiguous=status_code not in {400, 401, 403, 404, 422, 429},
+                ambiguous=status_code not in _REJECTED,
                 status_code=status_code,
                 raw_response=raw,
             )

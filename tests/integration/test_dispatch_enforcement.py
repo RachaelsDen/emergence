@@ -114,6 +114,51 @@ async def test_replay_recovers_when_the_output_and_fallback_write_both_fail(
 
 
 @pytest.mark.anyio
+async def test_output_archive_failure_with_healthy_storage_is_an_ambiguous_outcome(
+    migrated_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return answer()
+
+    async with gateway_for(migrated_path, settings_for(), respond) as (gateway, ledger, db, spool):
+        publish = spool.publish
+
+        async def fail_output(
+            key: RecordKey, payload: JsonValue, *, claim_request_id: str | None = None
+        ) -> ArchiveReference:
+            if key.kind == "output":
+                raise OSError("simulated output storage failure")
+            return await publish(key, payload, claim_request_id=claim_request_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(spool, "publish", fail_output)
+            with pytest.raises(GatewayError, match="output_archive_failed") as caught:
+                await gateway.infer(invocation(), "lost-output")
+        request_id = caught.value.request_id
+        assert request_id is not None
+        failed = await gateway.get(request_id)
+        assert failed.state is RequestState.AMBIGUOUS
+        assert failed.error_code == "output_archive_failed" and failed.result is None
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
+        replay = await gateway.infer(invocation(), "lost-output")
+        assert replay.replayed and replay.request_id == request_id
+        assert replay.state is RequestState.AMBIGUOUS
+        assert replay.error_code == "output_archive_failed"
+        async with db.session() as session:
+            events = await session.scalars(
+                select(request_events.c.kind).order_by(request_events.c.sequence)
+            )
+            assert tuple(events) == ("admitted", "dispatched", "ambiguous")
+        resolved = await gateway.resolve(request_id, None, "Confirmed no charge", "operator")
+        assert resolved.state is RequestState.RESOLVED
+        assert (await ledger.balance("p", NOW)).reserved == 0
+    assert calls == ["/v1/chat/completions"]
+
+
+@pytest.mark.anyio
 async def test_known_free_rejection_releases_funds_and_replays_failure(migrated_path: Path) -> None:
     calls: list[str] = []
 
