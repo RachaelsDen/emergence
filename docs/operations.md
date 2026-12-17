@@ -109,7 +109,10 @@ The examples are candidates, not tested account settings.
   project service-account inference key and separate restricted Admin
   reporting key in their respective named environment variables.
   Reporting uses the organization usage/cost endpoints and scoped project
-  data; a working inference key does not prove reporting access. Maintain
+  data; a working inference key does not prove reporting access. A day's report
+  may name at most 64 distinct models or line items per project. A larger one,
+  or labels that keep changing between polls, is recorded as unavailable
+  (`too_many_report_dimensions`) and none of its costs are written. Maintain
   `reporting_key_expires_at` and investigate expiry warnings. Confirm actual
   credit assignment and account spending/auto-reload settings independently.
 - **llama.cpp:** set the compatible base and exact model ID for a trusted

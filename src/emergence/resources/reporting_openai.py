@@ -14,6 +14,10 @@ from .reporting_parsers import Counter, WireModel, WireObject, WireValue
 from .schemas import CostBucket, ReportingError, ReportingIssue, ReportScope, UsageBucket, Window
 
 _MAX_PAGES: Final = 400
+# Distinct models or line items one day's report may carry, and the identities ever kept
+# for one project and day. A hostile endpoint could otherwise turn each poll into thousands
+# of ledger rows written under the shared database writer; real reports carry far fewer.
+MAX_REPORT_DIMENSIONS: Final = 64
 _DAY: Final = 86400
 type ReportKind = Literal["usage", "costs"]
 
@@ -201,3 +205,5 @@ class OpenAIAdmin:
             if label in labels or (label is not None and self.safe_text(label) != label):
                 raise ReportingError(ReportingIssue.INVALID_SCHEMA)
             labels.add(label)
+            if len(labels) > MAX_REPORT_DIMENSIONS:
+                raise ReportingError(ReportingIssue.TOO_MANY_DIMENSIONS)

@@ -13,6 +13,7 @@ from test_migrations import migrated_path as migrated_path
 
 from emergence.config import ModelConfig, ProviderConfig, ProviderKind, QuotaPolicy, Settings
 from emergence.resources import QuotaMonitor
+from emergence.resources.reporting_openai import MAX_REPORT_DIMENSIONS
 from emergence.resources.schemas import ReportingIssue
 from emergence.storage.archive import Spool
 from emergence.storage.database import Database
@@ -480,3 +481,86 @@ async def test_run_caps_concurrency_and_cancels_inflight_poll(
                 tasks.cancel_scope.cancel()
         assert exited.is_set() and inflight == 0
         assert await monitor.latest() == ()
+
+
+def cost_rows(prefix: str, count: int) -> str:
+    return ",".join(
+        f'{{"object":"organization.costs.result","project_id":"proj_fixture",'
+        f'"line_item":"{prefix}{index}","amount":{{"value":0.01,"currency":"usd"}}}}'
+        for index in range(count)
+    )
+
+
+def ledger_rows() -> str:
+    return (
+        "SELECT count(*) FROM usage_transactions "
+        "WHERE request_id IS NULL AND json_extract(scope, '$.source') = 'reporting:openai'"
+    )
+
+
+@pytest.mark.anyio
+async def test_a_day_may_report_at_most_the_bounded_number_of_dimensions(
+    migrated_path: Path,
+) -> None:
+    reports = iter(
+        [cost_rows("x", MAX_REPORT_DIMENSIONS + 1), cost_rows("y", MAX_REPORT_DIMENSIONS)]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/organization/usage/completions":
+            return page(request, rows=usage())
+        return page(request, rows=next(reports))
+
+    async with monitor_for(
+        migrated_path, Settings(providers={"o": config(ProviderKind.OPENAI)}), handler
+    ) as (
+        monitor,
+        db,
+    ):
+        flooded = {item.resource: item for item in await monitor.poll_once("o")}
+        assert flooded["usage"].status == "verified"
+        assert flooded["costs"].status == "unavailable"
+        assert flooded["costs"].issue is ReportingIssue.TOO_MANY_DIMENSIONS
+        async with db.session() as session:
+            assert await session.scalar(text(ledger_rows())) == 0
+
+        accepted = {item.resource: item for item in await monitor.poll_once("o")}
+        assert accepted["costs"].status == "verified" and accepted["costs"].issue is None
+        assert len(accepted["costs"].costs) == MAX_REPORT_DIMENSIONS
+        async with db.session() as session:
+            assert await session.scalar(text(ledger_rows())) == MAX_REPORT_DIMENSIONS
+
+
+@pytest.mark.anyio
+async def test_labels_that_rotate_between_polls_cannot_grow_a_days_rows(
+    migrated_path: Path,
+) -> None:
+    # 40 kept, then 40 different ones (80 in total), then the first 40 plus 24 more (64).
+    reports = iter(
+        [cost_rows("a", 40), cost_rows("b", 40), cost_rows("a", 40) + "," + cost_rows("c", 24)]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/organization/usage/completions":
+            return page(request, rows=usage())
+        return page(request, rows=next(reports))
+
+    async with monitor_for(
+        migrated_path, Settings(providers={"o": config(ProviderKind.OPENAI)}), handler
+    ) as (
+        monitor,
+        db,
+    ):
+        first = {item.resource: item for item in await monitor.poll_once("o")}
+        assert first["costs"].status == "verified" and len(first["costs"].costs) == 40
+        rotated = {item.resource: item for item in await monitor.poll_once("o")}
+        # Usage is still recorded; only the costs report is refused, and none of it written.
+        assert rotated["usage"].status == "verified"
+        assert rotated["costs"].status == "unavailable"
+        assert rotated["costs"].issue is ReportingIssue.TOO_MANY_DIMENSIONS
+        async with db.session() as session:
+            assert await session.scalar(text(ledger_rows())) == 40
+        grown = {item.resource: item for item in await monitor.poll_once("o")}
+        assert grown["costs"].status == "verified" and len(grown["costs"].costs) == 64
+        async with db.session() as session:
+            assert await session.scalar(text(ledger_rows())) == 64

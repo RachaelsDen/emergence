@@ -1405,6 +1405,7 @@
           "response_too_large",
           "invalid_json",
           "invalid_schema",
+          "too_many_report_dimensions",
           "invalid_pagination",
           "scope_mismatch",
           "archive_detail_unavailable"

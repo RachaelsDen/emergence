@@ -19,8 +19,9 @@ from emergence.storage.database import Database
 from emergence.storage.models import archive_references, quota_observations, usage_transactions
 from emergence.storage.repositories import ArchiveReference
 
+from .reporting_openai import MAX_REPORT_DIMENSIONS
 from .reporting_parsers import ZAI_CATEGORIES, WireValue
-from .schemas import QuotaObservation, ReportingIssue, Window
+from .schemas import QuotaObservation, ReportingError, ReportingIssue, Window
 
 
 class _ArchiveProjection(SafeModel):
@@ -150,8 +151,14 @@ async def _reconcile(
         )
         # SQLite SUM would convert these exact amounts into binary floats.
         with localcontext(prec=2048):
-            for identity, amount in previous:
+            known: set[str] = set()
+            for identity, amount in previous:  # One pass: a result can be read only once.
+                known.add(identity)
                 deltas[identity] = deltas.get(identity, Decimal(0)) - amount
+        # Labels that change from poll to poll would otherwise grow this day's rows without
+        # end; a report that would push the day past the bound is kept in full or not at all.
+        if len(known | deltas.keys()) > MAX_REPORT_DIMENSIONS:
+            raise ReportingError(ReportingIssue.TOO_MANY_DIMENSIONS)
         for identity, delta in deltas.items():
             if not delta:
                 continue

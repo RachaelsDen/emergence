@@ -229,26 +229,34 @@ class QuotaMonitor:
                     await self._failure(name, kind, config, now, error.issue, scope=scope)
                 )
                 continue
-            observations.extend(
-                await self._store.append(
-                    (
-                        QuotaObservation(
-                            provider=name,
-                            resource=kind,
-                            unit="USD" if kind == "costs" else "tokens",
-                            source="reporting:openai",
-                            observed_at=now,
-                            confidence="provider_report_may_lag",
-                            status="verified",
-                            issue=alert,
-                            scope=scope,
-                            window=report.window,
-                            usage=report.usage,
-                            costs=report.costs,
+            try:
+                observations.extend(
+                    await self._store.append(
+                        (
+                            QuotaObservation(
+                                provider=name,
+                                resource=kind,
+                                unit="USD" if kind == "costs" else "tokens",
+                                source="reporting:openai",
+                                observed_at=now,
+                                confidence="provider_report_may_lag",
+                                status="verified",
+                                issue=alert,
+                                scope=scope,
+                                window=report.window,
+                                usage=report.usage,
+                                costs=report.costs,
+                            ),
                         ),
-                    ),
-                    config.stale_after_seconds,
-                    report.pages,
+                        config.stale_after_seconds,
+                        report.pages,
+                    )
                 )
-            )
+            except ReportingError as error:
+                # The store refused the report whole, so none of its money was written.
+                observations.extend(
+                    await self._failure(
+                        name, kind, config, now, error.issue, pages=report.pages, scope=scope
+                    )
+                )
         return tuple(observations)

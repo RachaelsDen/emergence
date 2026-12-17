@@ -29,6 +29,7 @@ class ReportingIssue(StrEnum):
     TOO_LARGE = "response_too_large"
     INVALID_JSON = "invalid_json"
     INVALID_SCHEMA = "invalid_schema"
+    TOO_MANY_DIMENSIONS = "too_many_report_dimensions"
     INVALID_PAGINATION = "invalid_pagination"
     SCOPE_MISMATCH = "scope_mismatch"
     ARCHIVE_DETAIL_UNAVAILABLE = "archive_detail_unavailable"
