@@ -10,6 +10,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from _gateway_fixture import answer, gateway_for
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -433,9 +434,14 @@ async def test_startup_folds_each_provider_so_no_admission_pays_for_history(
     migrated_path: Path,
 ) -> None:
     settings = configuration(ProviderKind.OPENAI)
-    async with Database(migrated_path) as db:
-        ledger = await prepared(db, settings)
+    async with gateway_for(migrated_path, settings, lambda request: answer()) as (
+        gateway,
+        _,
+        db,
+        _,
+    ):
         current = await current_period(db, settings, NOW)
+
         # Forty days of reports written without any fold, as rows that predate the revision.
         async with db.write() as session:
             for index in range(40):
@@ -443,7 +449,7 @@ async def test_startup_folds_each_provider_so_no_admission_pays_for_history(
                     scoped_report(Decimal(index) / 100, NOW - timedelta(days=39 - index))
                 )
         assert await stored_rows(db) == 0
-        await ledger.initialize()
+        await gateway.initialize()
         async with db.session() as session:
             folded = await session.scalar(
                 select(usage_fold_state.c.folded_through).where(

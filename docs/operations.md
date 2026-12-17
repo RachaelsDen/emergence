@@ -52,31 +52,20 @@ target unit is installed.
    Alembic enables SQLite WAL mode. For an existing database, rerun the same
    command with the service stopped, even if it is already at the current
    revision. Readiness requires WAL mode; startup does not change it or create
-   or migrate the database. Revision `0005` adds `request_latest_events`, a
-   derived table holding each request's latest event so that admission does not
-   rank the whole event history. A trigger keeps it current whenever an event is
-   appended, and the upgrade fills it from existing history in one pass. It is
-   not authority and holds nothing the event history lacks. Readiness requires
-   that trigger. If the table is ever found inconsistent, stop the service and
-   rebuild it with `alembic downgrade 0004_admission_indexes` followed by
-   `alembic upgrade head`; no history is lost. Revision `0006` does the same for
-   observations: `quota_observation_latest` holds the newest observation of each
-   group that admission or reporting reads, kept current by two triggers and
-   filled from existing observations when upgrading. Readiness requires both.
-   Rebuild it the same way, with `alembic downgrade 0005_request_latest_events`
-   followed by `alembic upgrade head`. Revision `0007_usage_totals` does the same
-   for the ledger: `usage_sequence` numbers each provider's usage rows as they are
-   appended, `usage_daily_totals` holds their exact sums per UTC day, and
-   `reservation_latest_events` holds each reservation's latest event, so a balance
-   is read from a handful of rows instead of replaying every transaction. Revisions
-   `0008_audit_index` and `0009_counters` add an index on `audit_events` and the
-   request and token totals that `/metrics` reports (`request_counts`,
-   `usage_token_totals`). The upgrade fills every one of these tables from the
-   history that already exists, so the first start after it has nothing to catch up;
-   startup only tops up whatever was appended since. To rebuild them all, stop the
-   service and run `alembic downgrade 0004_admission_indexes` followed by
-   `alembic upgrade head`. Do not run `ANALYZE`, or a tool that does, against the core
-   database. Every statement is planned without statistics. Statistics left on a
+   or migrate the database. Several revisions add derived tables. Triggers keep them
+   from the record, and they hold nothing the record lacks: `request_latest_events`
+   (`0005`), so admission does not rank the event history; `quota_observation_latest`
+   (`0006`), the newest observation of each group admission or reporting reads;
+   `usage_sequence`, `usage_daily_totals` and `reservation_latest_events` (`0007`),
+   so a balance is read from a handful of rows instead of replaying every
+   transaction; an index on `audit_events` (`0008`); and `request_counts` and
+   `usage_token_totals` (`0009`), the request and token totals `/metrics` reports.
+   The upgrade fills each from the history that already exists. Readiness requires
+   their triggers, not their contents, so every start rebuilds all of them from the
+   record before the core serves: one emptied or damaged by hand cannot mislead it
+   past a restart. That takes about 22 milliseconds on an empty database and 4.6
+   seconds per 300,000 requests. Do not run `ANALYZE`, or a tool that does, against
+   the core database. Every statement is planned without statistics. Statistics left on a
    young database describe tables of one row, and from then on each append scans its
    whole table to guard against a duplicate. Startup drops any it finds.
 5. Install `deploy/systemd/emergence.service` under

@@ -35,7 +35,6 @@ from .budgets import BudgetBalance as BudgetBalance
 from .pricing import BudgetError as BudgetError
 from .pricing import check_money, effective, install_prices, rates, stamp, version_key
 from .request_account import RequestAccount
-from .usage_totals import fold_usage
 
 
 class BudgetLedger:
@@ -49,10 +48,6 @@ class BudgetLedger:
         async with self.database.write() as session:
             await validate_accounting_timezone(session, self.settings)
             await install_prices(session, self.settings, self._redactor)
-            # Bring each provider's usage totals up to date now, so that no admission
-            # pays for the whole history to catch up while it holds the writer.
-            for provider in self.settings.providers:
-                await fold_usage(session, provider)
 
     async def reserve(
         self,

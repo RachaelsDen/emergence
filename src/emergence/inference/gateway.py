@@ -22,6 +22,7 @@ from emergence.inference.request_state import RequestState as RequestState
 from emergence.inference.schemas import InferenceRequest
 from emergence.providers.base import ProviderFailure
 from emergence.providers.registry import Registry
+from emergence.resources.derived import rebuild_derived_tables
 from emergence.resources.ledger import BudgetLedger
 from emergence.resources.pricing import stamp
 from emergence.resources.schemas import utc_now
@@ -62,6 +63,9 @@ class Gateway:
         """Run once before accepting traffic in the single core process."""
         async with self.database.write() as session:
             await disregard_planner_statistics(session)
+            # Before anything reads them: a derived table emptied or damaged by hand
+            # would pass readiness and then be read as too little.
+            await rebuild_derived_tables(session)
         await self.ledger.initialize()
         await self.recover()
 
