@@ -35,6 +35,7 @@ from .budgets import BudgetBalance as BudgetBalance
 from .pricing import BudgetError as BudgetError
 from .pricing import check_money, effective, install_prices, rates, stamp, version_key
 from .request_account import RequestAccount
+from .usage_totals import fold_usage
 
 
 class BudgetLedger:
@@ -48,6 +49,10 @@ class BudgetLedger:
         async with self.database.write() as session:
             await validate_accounting_timezone(session, self.settings)
             await install_prices(session, self.settings, self._redactor)
+            # Bring each provider's usage totals up to date now, so that no admission
+            # pays for the whole history to catch up while it holds the writer.
+            for provider in self.settings.providers:
+                await fold_usage(session, provider)
 
     async def reserve(
         self,
@@ -75,7 +80,7 @@ class BudgetLedger:
         )
         check_money(amount)
         current = await period(session, self.settings, request.provider, now)
-        balance = await projection(session, self.settings, request.provider, current)
+        balance = await projection(session, self.settings, request.provider, current, maintain=True)
         if balance.available is None or balance.period_id is None:
             raise BudgetError("budget_missing")
         with localcontext(prec=2048):
@@ -258,7 +263,7 @@ class BudgetLedger:
                 current = await period(
                     session, bound, provider, datetime.fromisoformat(existing.occurred_at)
                 )
-                balance = await projection(session, bound, provider, current)
+                balance = await projection(session, bound, provider, current, maintain=True)
                 return AdjustmentReceipt(
                     **balance.model_dump(), adjustment_id=identity, replayed=True
                 )
@@ -282,5 +287,5 @@ class BudgetLedger:
                     occurred_at=stamp(now),
                 )
             )
-            balance = await projection(session, self.settings, provider, current)
+            balance = await projection(session, self.settings, provider, current, maintain=True)
             return AdjustmentReceipt(**balance.model_dump(), adjustment_id=identity, replayed=False)

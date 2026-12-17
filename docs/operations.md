@@ -64,7 +64,13 @@ target unit is installed.
    group that admission or reporting reads, kept current by two triggers and
    filled from existing observations when upgrading. Readiness requires both.
    Rebuild it the same way, with `alembic downgrade 0005_request_latest_events`
-   followed by `alembic upgrade head`.
+   followed by `alembic upgrade head`. Revision `0007_usage_totals` does the same
+   for the ledger: `usage_sequence` numbers each provider's usage rows as they are
+   appended, `usage_daily_totals` holds their exact sums per UTC day, and
+   `reservation_latest_events` holds each reservation's latest event, so a balance
+   is read from a handful of rows instead of replaying every transaction. Startup
+   brings the totals up to date before the first admission; rebuild them the same
+   way from `0006_observation_latest`.
 5. Install `deploy/systemd/emergence.service` under
    `/etc/systemd/system/`. Run `systemctl daemon-reload`, then
    `systemctl enable --now emergence.service`. Check

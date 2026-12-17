@@ -12,6 +12,7 @@ from sqlalchemy.exc import OperationalError
 from emergence.storage.admission_indexes import ADMISSION_INDEXES
 from emergence.storage.database import Database
 from emergence.storage.latest_events import request_live_index
+from emergence.storage.usage_totals import reservation_hold_index
 
 PROJECT = Path(__file__).resolve().parents[2]
 
@@ -64,6 +65,8 @@ async def test_wal_allows_writes_with_a_reader_and_is_required_for_readiness(
         "missing_latest_events_trigger",
         "missing_observation_trigger",
         "missing_applicable_trigger",
+        "missing_usage_trigger",
+        "missing_reservation_trigger",
     ],
 )
 async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: str) -> None:
@@ -76,6 +79,8 @@ async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: st
         "missing_latest_events_trigger": "DROP TRIGGER request_events_track_latest",
         "missing_observation_trigger": "DROP TRIGGER quota_observations_track_latest",
         "missing_applicable_trigger": "DROP TRIGGER quota_observations_track_applicable",
+        "missing_usage_trigger": "DROP TRIGGER usage_transactions_sequence",
+        "missing_reservation_trigger": "DROP TRIGGER reservation_events_track_latest",
     }
     async with Database(migrated_path) as database:
         assert await database.readiness()
@@ -161,7 +166,10 @@ def test_admission_indexes_exist_after_upgrade_and_survive_a_round_trip(
     path = tmp_path / "indexes.sqlite3"
     monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
     config = Config(str(PROJECT / "alembic.ini"))
-    expected = {name for name, _ in ADMISSION_INDEXES} | {request_live_index.name}
+    expected = {name for name, _ in ADMISSION_INDEXES} | {
+        request_live_index.name,
+        reservation_hold_index.name,
+    }
 
     def present() -> set[str]:
         with closing(sqlite3.connect(path)) as connection:
@@ -323,3 +331,57 @@ def test_observation_latest_upgrade_fills_the_table_from_history_and_tracks_new_
     # The observations are untouched and suffice to rebuild the table.
     command.upgrade(config, "head")
     assert latest() == tracked
+
+
+def test_usage_totals_upgrade_numbers_existing_rows_per_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "usage-totals.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    statement = (
+        "INSERT INTO usage_transactions (id, reconciliation_id, provider_id, currency, "
+        "occurred_at) VALUES (?, ?, ?, 'USD', '2026-11-20T00:00:00.000000+00:00')"
+    )
+
+    def numbered() -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute(
+                "SELECT provider_id, sequence, usage_id FROM usage_sequence "
+                "ORDER BY provider_id, sequence"
+            ).fetchall()
+
+    command.upgrade(config, "0006_observation_latest")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        for provider in ("p", "q"):
+            connection.execute("INSERT INTO providers VALUES (?, 'openai')", (provider,))
+        for identity in ("first", "second", "third"):
+            connection.execute(statement, (identity, identity, "p"))
+        connection.execute(statement, ("elsewhere", "elsewhere", "q"))
+    command.upgrade(config, "head")
+    # Rows that predate the sequence are numbered in insertion order, each provider apart.
+    assert numbered() == [
+        ("p", 1, "first"),
+        ("p", 2, "second"),
+        ("p", 3, "third"),
+        ("q", 1, "elsewhere"),
+    ]
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT * FROM usage_fold_state").fetchall() == []
+    # From here on the trigger numbers each append, whichever code path wrote it.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(statement, ("fourth", "fourth", "p"))
+        connection.execute(statement, ("later", "later", "q"))
+    assert ("p", 4, "fourth") in numbered() and ("q", 2, "later") in numbered()
+    command.downgrade(config, "0006_observation_latest")
+    with closing(sqlite3.connect(path)) as connection:
+        names = (
+            "'usage_sequence', 'usage_fold_state', 'usage_daily_totals', "
+            "'reservation_latest_events', 'usage_transactions_sequence', "
+            "'reservation_events_track_latest', 'ix_reservation_latest_events_open'"
+        )
+        assert connection.execute(
+            f"SELECT count(*) FROM sqlite_schema WHERE name IN ({names})"
+        ).fetchone() == (0,)
+    command.upgrade(config, "head")
+    assert ("p", 4, "fourth") in numbered() and ("q", 2, "later") in numbered()

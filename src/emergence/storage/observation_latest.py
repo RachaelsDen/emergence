@@ -10,8 +10,6 @@ from .models import providers, quota_observations
 
 metadata: Final = MetaData()
 
-SCHEMA_HEAD: Final = "0006_observation_latest"
-
 
 class Scope(IntEnum):
     """The observations a latest row is drawn from, and how they are grouped."""

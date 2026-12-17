@@ -1,8 +1,6 @@
 """Calendar period projection and conservative, unattributed cost comparison."""
 
-import json
-from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import Literal, NamedTuple
 from uuid import uuid4
@@ -16,12 +14,11 @@ from emergence.storage.models import (
     budget_adjustments,
     budget_period_events,
     budget_periods,
-    request_reservations,
-    reservation_events,
-    usage_transactions,
 )
+from emergence.storage.usage_totals import active_holds
 
 from .pricing import BudgetError, stamp
+from .usage_totals import usage_totals
 
 
 class BudgetBalance(SafeModel):
@@ -155,29 +152,19 @@ async def projection(
     settings: Settings,
     provider: str,
     current: BudgetPeriod,
+    *,
+    maintain: bool = False,
 ) -> BudgetBalance:
+    """One provider's balance.
+
+    A writable caller passes `maintain` so that the usage totals read here are stored
+    as well as computed; a read-only caller folds what is missing in memory.
+    """
     config = settings.providers.get(provider)
     if config is None:
         raise BudgetError("unknown_provider")
     key, start, end, opening = current
     openai = config.kind == ProviderKind.OPENAI
-    holds, events, usage = request_reservations.c, reservation_events.c, usage_transactions.c
-    terminal = select(events.request_id).where(events.kind.in_(("settled", "released")))
-    active = select(holds.budget_period_id, holds.amount).where(
-        holds.provider_id == provider,
-        holds.request_id.not_in(terminal),
-    )
-    costs = (
-        select(usage_transactions, holds.created_at.label("admission"))
-        .outerjoin(
-            request_reservations,
-            holds.request_id == usage.request_id,
-        )
-        .where(usage.provider_id == provider, usage.currency == "USD")
-    )
-    if not openai:
-        active = active.where(holds.budget_period_id == key)
-        costs = costs.where(usage.budget_period_id == key)
     adjustments = await session.scalars(
         select(budget_adjustments.c.amount_delta).where(
             budget_adjustments.c.budget_period_id == key
@@ -185,49 +172,27 @@ async def projection(
     )
     with localcontext(prec=2048):
         adjusted = sum((Decimal(v) for v in adjustments), Decimal(0))
-        reserved = all_holds = estimated = virtual = independent = period_independent = Decimal(0)
-        for period_id, amount in await session.execute(active):
+        reserved = all_holds = Decimal(0)
+        # OpenAI's exposure covers every period; other providers count the current one.
+        for period_id, amount in await active_holds(session, provider, None if openai else key):
             all_holds += amount
             if period_id == key:
                 reserved += amount
-        measured: defaultdict[date, Decimal] = defaultdict(Decimal)
-        estimates: defaultdict[date, Decimal] = defaultdict(Decimal)
-        period_estimates: defaultdict[date, Decimal] = defaultdict(Decimal)
-        for row in await session.execute(costs):
-            if row.request_id is None:
-                if not openai or row.measured_cost is None:
-                    continue
-                scope = json.loads(row.scope)
-                if (scope["source"], scope["organization"], scope["project"]) != (
-                    "reporting:openai",
-                    config.organization,
-                    config.project,
-                ):
-                    continue
-                bucket = datetime.fromisoformat(row.window_start).astimezone(UTC)
-                if bucket != datetime.combine(bucket.date(), datetime.min.time(), UTC) or (
-                    datetime.fromisoformat(row.window_end) != bucket + timedelta(days=1)
-                ):
-                    raise BudgetError("unexpected_cost_window")
-                # All line items and their signed revisions belong to this one scoped day.
-                measured[bucket.date()] += row.measured_cost
-            else:
-                estimate = row.estimated_cost or Decimal(0)
-                if row.budget_period_id == key:
-                    estimated += estimate
-                    virtual += row.virtual_charge or Decimal(0)
-                if openai:
-                    first = datetime.fromisoformat(row.admission).astimezone(UTC).date()
-                    last = datetime.fromisoformat(row.occurred_at).astimezone(UTC).date()
-                    if first == last:
-                        estimates[first] += estimate
-                        if row.budget_period_id == key:
-                            period_estimates[first] += estimate
-                    else:
-                        # The billable instant is unknown: do not claim any day's coverage.
-                        independent += estimate
-                        if row.budget_period_id == key:
-                            period_independent += estimate
+        totals = await usage_totals(
+            session,
+            provider,
+            key,
+            openai,
+            ("reporting:openai", config.organization or "", config.project or ""),
+            maintain=maintain,
+        )
+        estimated, virtual = totals.estimated, totals.virtual
+        independent, period_independent = totals.independent, totals.period_independent
+        measured, estimates, period_estimates = (
+            totals.measured,
+            totals.estimates,
+            totals.period_estimates,
+        )
         exposure = measured_total = None
         spent = virtual
         if openai:

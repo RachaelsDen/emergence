@@ -20,9 +20,10 @@ from .gateway_state import metadata as gateway_metadata
 from .latest_events import TRACKING_TRIGGERS as LATEST_EVENT_TRIGGERS
 from .latest_events import metadata as latest_metadata
 from .models import AUTHORITY_TABLES, metadata, trigger_definitions
-from .observation_latest import SCHEMA_HEAD
 from .observation_latest import TRACKING_TRIGGERS as OBSERVATION_TRIGGERS
 from .observation_latest import metadata as observation_metadata
+from .usage_totals import RESERVATION_TRIGGERS, SCHEMA_HEAD, USAGE_TRIGGERS
+from .usage_totals import metadata as usage_metadata
 
 BUSY_TIMEOUT_MS: Final = 1000
 
@@ -102,7 +103,11 @@ class Database:
     async def readiness(self) -> bool:
         """Check WAL mode, the Alembic revision, table columns and required triggers."""
         tables = (*metadata.sorted_tables, *gateway_metadata.sorted_tables)
-        derived = (*latest_metadata.sorted_tables, *observation_metadata.sorted_tables)
+        derived = (
+            *latest_metadata.sorted_tables,
+            *observation_metadata.sorted_tables,
+            *usage_metadata.sorted_tables,
+        )
         authorities = (*AUTHORITY_TABLES, *GATEWAY_AUTHORITY)
         try:
             async with self.session() as session:
@@ -123,7 +128,12 @@ class Database:
                     for name, sql in trigger_definitions(table).items()
                 }
                 # Without them new rows would stop updating the tables admission reads.
-                for name, sql in (*LATEST_EVENT_TRIGGERS, *OBSERVATION_TRIGGERS):
+                for name, sql in (
+                    *LATEST_EVENT_TRIGGERS,
+                    *OBSERVATION_TRIGGERS,
+                    *USAGE_TRIGGERS,
+                    *RESERVATION_TRIGGERS,
+                ):
                     required[name] = sql
                 return all(definitions.get(name) == sql for name, sql in required.items())
         except SQLAlchemyError:
