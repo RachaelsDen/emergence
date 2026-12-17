@@ -235,6 +235,27 @@ async def test_oversized_response_archives_only_decoded_and_redacted_evidence(
 
 
 @pytest.mark.anyio
+async def test_known_rejection_with_duplicate_members_stays_a_final_rejection(
+    migrated_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_E005_INFERENCE", "synthetic-b1-inference")
+    # A repeated member in the body must not turn a definitive rejection into a hold.
+    body = b'{"error":{"code":"forbidden","code":"denied"},"echo":"synthetic-b1-inference"}'
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(403, content=body)
+
+    async with gateway_for(migrated_path, settings_for(), respond) as (gateway, ledger, _, _):
+        rejected = await gateway.infer(invocation(), "duplicate-rejection")
+        assert rejected.state is RequestState.FAILED
+        assert rejected.error_code == "provider_rejected"
+        assert (await ledger.balance("p", NOW)).reserved == 0
+    assert calls == ["/v1/chat/completions"]
+
+
+@pytest.mark.anyio
 async def test_storage_maximum_still_enforces_billable_bound_policy(
     migrated_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -388,11 +388,17 @@ class ChatAdapter:
         except DuplicateMember:
             # Keep every member as evidence, but only as decoded names and values the
             # redactor has seen: raw text can hide a credential inside JSON escapes.
+            evidence = self._conflicting_evidence(content)
+            if status_code in _REJECTED:
+                # The headers already proved the rejection, whatever shape the body has.
+                raise ProviderFailure(
+                    "provider_rejected", status_code=status_code, raw_response=evidence
+                ) from None
             raise ProviderFailure(
                 "provider_schema_error",
                 ambiguous=True,
                 status_code=status_code,
-                raw_response=self._conflicting_evidence(content),
+                raw_response=evidence,
             ) from None
         except (ValueError, RecursionError):
             raw = self._partial_evidence(content)

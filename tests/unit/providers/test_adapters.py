@@ -469,16 +469,26 @@ DUPLICATE_EVIDENCE: Final[list[tuple[int, bytes, JsonValue]]] = [
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("status", "body", "evidence"), DUPLICATE_EVIDENCE)
-async def test_duplicate_members_keep_every_member_as_ambiguous_evidence(
+async def test_duplicate_members_keep_every_member_and_a_rejection_stays_final(
     status: int, body: bytes, evidence: JsonValue
 ) -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(status, content=body))
     ) as client:
-        with pytest.raises(ProviderFailure, match="provider_schema_error") as caught:
+        with pytest.raises(ProviderFailure) as caught:
             await Registry(configured(ProviderKind.ZAI), client).get("provider").infer(request())
-    assert caught.value.ambiguous
+    # Every member is kept, and the status keeps the meaning it has for any other body.
     assert caught.value.raw_response == evidence
+    expected = (
+        ("provider_rejected", False)
+        if status in (400, 401, 403, 404, 422, 429)
+        else (
+            "provider_schema_error",
+            True,
+        )
+    )
+    assert (caught.value.code, caught.value.ambiguous) == expected
+    assert caught.value.status_code == status
 
 
 @pytest.mark.anyio
