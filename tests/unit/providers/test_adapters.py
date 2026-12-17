@@ -542,6 +542,104 @@ async def test_interrupted_body_keeps_the_rejection_meaning_of_its_status(
     assert caught.value.raw_response == '{"error":"partial'
 
 
+def _limited(settings: Settings, limit: int) -> Settings:
+    provider = settings.providers["provider"].model_copy(update={"response_limit_bytes": limit})
+    return settings.model_copy(update={"providers": {"provider": provider}})
+
+
+ESCAPED = rb'{"echo":"sk-synthetic-\u0069nference","api_key":"x"}'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "body", "limit", "code", "expected"),
+    [
+        # The limit falls just after the last literal opens, so that one stays open.
+        (
+            "oversized",
+            ESCAPED,
+            len(ESCAPED) - 3,
+            "provider_response_too_large",
+            '{"echo":"[REDACTED]","api_key":"',
+        ),
+        (
+            "interrupted",
+            ESCAPED,
+            1024,
+            "provider_transport_error",
+            '{"echo":"[REDACTED]","api_key":"x"}',
+        ),
+        (
+            "unparsable",
+            ESCAPED + b" trailing",
+            1024,
+            "provider_schema_error",
+            '{"echo":"[REDACTED]","api_key":"x"} trailing',
+        ),
+    ],
+    ids=["oversized", "interrupted", "unparsable"],
+)
+async def test_partial_evidence_redacts_credentials_written_with_json_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: bytes,
+    limit: int,
+    code: str,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("FIXTURE_INFERENCE_KEY", "sk-synthetic-inference")
+
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield body
+            raise httpx.ReadError("synthetic disconnect after the credential")
+
+    response = (
+        httpx.Response(200, stream=Interrupted())
+        if path == "interrupted"
+        else httpx.Response(200, content=body)
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+        with pytest.raises(ProviderFailure, match=code) as caught:
+            await (
+                Registry(_limited(configured(ProviderKind.ZAI), limit), client)
+                .get("provider")
+                .infer(request())
+            )
+    assert isinstance(caught.value.raw_response, str)
+    assert caught.value.raw_response == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("body", "limit", "expected"),
+    [
+        # Cut inside a literal: its decodable prefix is kept and it stays visibly open.
+        (b'{"echo":"cut \\u00', 14, '{"echo":"cut '),
+        # A literal that cannot be decoded is replaced rather than shown unchecked.
+        (b'{"echo":"line\nbreak"}', 1024, '{"echo":"[unparsed text]"}'),
+        # Text that is not inside a JSON string is redacted as it stands.
+        (b"<p>sk-synthetic-inference</p>", 1024, "<p>[REDACTED]</p>"),
+        (b"plain \\u0061 text", 1024, "plain \\u0061 text"),
+    ],
+)
+async def test_partial_evidence_keeps_structure_and_only_decodable_strings(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, limit: int, expected: str
+) -> None:
+    monkeypatch.setenv("FIXTURE_INFERENCE_KEY", "sk-synthetic-inference")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    ) as client:
+        with pytest.raises(ProviderFailure) as caught:
+            await (
+                Registry(_limited(configured(ProviderKind.ZAI), limit), client)
+                .get("provider")
+                .infer(request())
+            )
+    assert isinstance(caught.value.raw_response, str)
+    assert caught.value.raw_response == expected
+
+
 @pytest.mark.anyio
 async def test_inference_has_a_total_deadline_independent_of_transport_phase_timeouts() -> None:
     config = configured(ProviderKind.ZAI)

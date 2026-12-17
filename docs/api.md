@@ -49,7 +49,10 @@ numbers are preserved as decimal strings to retain their exact digits.
 Normalized token counts remain integers. A provider response with repeated
 JSON members is kept as an ordered structure rather than an object: an object
 with a repeated name becomes a list of `[name, value]` pairs whose decoded
-names and values are redacted, so every member survives as evidence.
+names and values are redacted, so every member survives as evidence. A body
+that is oversized, interrupted or not valid JSON keeps its text only after
+each complete JSON string in it has been decoded and redacted; a string that
+cannot be decoded is replaced by `[unparsed text]`.
 Any request body with a repeated JSON member is refused with
 `422 duplicate_json_member` before the operation runs. A filesystem failure
 during a request returns `503 local_storage_unavailable`.

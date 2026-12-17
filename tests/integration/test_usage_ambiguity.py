@@ -193,6 +193,41 @@ async def test_invalid_wire_response_preserves_hold_and_replays_without_dispatch
 
 
 @pytest.mark.anyio
+async def test_oversized_response_archives_only_decoded_and_redacted_evidence(
+    migrated_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_E005_INFERENCE", "synthetic-b1-inference")
+    # The credential hides one letter behind a JSON escape, well inside the size limit.
+    body = b'{"echo":"synthetic-b1-\\u0069nference"' + b" " * 4096 + b"}"
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, content=body)
+
+    settings = settings_for()
+    async with gateway_for(migrated_path, settings, respond) as (gateway, ledger, database, spool):
+        first = await gateway.infer(invocation(), "oversized-escaped")
+        assert first.state is RequestState.AMBIGUOUS
+        assert first.error_code == "provider_response_too_large"
+        record_id = RecordKey(first.request_id, "output").record_id
+        async with database.session() as session:
+            row = (
+                await session.execute(
+                    select(archive_references).where(archive_references.c.record_id == record_id)
+                )
+            ).one()
+        record = await spool.read(ArchiveReference(record_id, row.checksum, row.size_bytes))
+        outcome = ArchivedOutcome.model_validate_json(record.split(b"\n", 2)[2])
+        assert outcome.failure is not None
+        evidence = outcome.failure.raw_response
+        assert isinstance(evidence, str) and evidence.startswith('{"echo":"[REDACTED]"')
+        assert b"synthetic-b1" not in record and b"\\u0069" not in record
+        assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
+    assert calls == ["/v1/chat/completions"]
+
+
+@pytest.mark.anyio
 async def test_storage_maximum_still_enforces_billable_bound_policy(
     migrated_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

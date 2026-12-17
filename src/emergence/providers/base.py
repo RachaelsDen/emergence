@@ -1,6 +1,7 @@
 """Chat-completion transport shared only where the wire protocol is compatible."""
 
 import json
+import re
 from typing import Final
 
 import httpx
@@ -205,6 +206,50 @@ class ChatAdapter:
             return None
         return self._redactor.value(ordered)
 
+    def _partial_evidence(self, data: bytes | bytearray) -> str:
+        """Redact a truncated or unparsable body after decoding every JSON string in it.
+
+        Literal redaction alone lets a credential written with JSON escapes reach the
+        archive. Text outside string literals is structure and is redacted as it stands.
+        """
+        text = data.decode("utf-8", errors="replace")
+        kept: list[str] = []
+        start = 0
+        while (quote := text.find('"', start)) >= 0:
+            kept.append(text[start:quote])
+            end = quote + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            closed = end < len(text)
+            kept.append(self._decoded_literal(text[quote + 1 : end], closed))
+            start = end + 1
+        kept.append(text[start:])
+        return self._redactor.text("".join(kept))
+
+    def _decoded_literal(self, body: str, closed: bool) -> str:
+        """One JSON string literal, decoded and redacted; an open one stays visibly open."""
+        if not closed:
+            # Keep the decodable prefix of a literal cut off by the limit or the disconnect.
+            index = 0
+            while index < len(body):
+                if body[index] != "\\":
+                    index += 1
+                elif index + 1 >= len(body) or (
+                    body[index + 1] == "u"
+                    and re.fullmatch(r"[0-9a-fA-F]{4}", body[index + 2 : index + 6]) is None
+                ):
+                    body = body[:index]
+                    break
+                else:
+                    index += 2
+        try:
+            decoded = json.loads(f'"{body}"')
+        except ValueError:
+            # Shown only when it can be decoded, so a literal that cannot be is not shown.
+            return '"[unparsed text]"' if closed else '"[unparsed text'
+        shown = json.dumps(self._redactor.text(decoded))
+        return shown if closed else shown[:-1]
+
     async def infer(self, request: InferenceRequest) -> InferenceResult:
         model = self.preflight(request, cost_enforced=False)
         body = bytearray()
@@ -237,7 +282,7 @@ class ChatAdapter:
                         remaining = self.config.response_limit_bytes - len(body)
                         if len(chunk) > remaining:
                             body.extend(chunk[:remaining])
-                            evidence = self._redactor.text(body.decode("utf-8", errors="replace"))
+                            evidence = self._partial_evidence(body)
                             if status_code in _REJECTED:
                                 # A known rejection is final even when its body was cut off.
                                 raise ProviderFailure(
@@ -259,7 +304,7 @@ class ChatAdapter:
                             append(chunk)
                     content = bytes(body)
         except (TimeoutError, httpx.RequestError):
-            evidence = self._redactor.text(body.decode("utf-8", errors="replace"))
+            evidence = self._partial_evidence(body)
             if status_code in _REJECTED:
                 # The headers already proved the rejection; an unreadable body changes nothing.
                 raise ProviderFailure(
@@ -290,7 +335,7 @@ class ChatAdapter:
                 raw_response=self._conflicting_evidence(content),
             ) from None
         except (ValueError, RecursionError):
-            raw = self._redactor.text(content.decode("utf-8", errors="replace"))
+            raw = self._partial_evidence(content)
         if not 200 <= status_code < 300:
             # Auth/rate-limit rejection is known not to be a successful inference;
             # other errors are conservative because providers can fail after work.
