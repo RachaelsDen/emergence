@@ -547,7 +547,7 @@ def _limited(settings: Settings, limit: int) -> Settings:
     return settings.model_copy(update={"providers": {"provider": provider}})
 
 
-ESCAPED = rb'{"echo":"sk-synthetic-\u0069nference","api_key":"x"}'
+ESCAPED = rb'{"echo":"sk-synthetic-\u0069nference","note":"x"}'
 
 
 @pytest.mark.anyio
@@ -560,21 +560,21 @@ ESCAPED = rb'{"echo":"sk-synthetic-\u0069nference","api_key":"x"}'
             ESCAPED,
             len(ESCAPED) - 3,
             "provider_response_too_large",
-            '{"echo":"[REDACTED]","api_key":"',
+            '{"echo":"[REDACTED]","note":"',
         ),
         (
             "interrupted",
             ESCAPED,
             1024,
             "provider_transport_error",
-            '{"echo":"[REDACTED]","api_key":"x"}',
+            '{"echo":"[REDACTED]","note":"x"}',
         ),
         (
             "unparsable",
             ESCAPED + b" trailing",
             1024,
             "provider_schema_error",
-            '{"echo":"[REDACTED]","api_key":"x"} trailing',
+            '{"echo":"[REDACTED]","note":"x"} trailing',
         ),
     ],
     ids=["oversized", "interrupted", "unparsable"],
@@ -707,3 +707,60 @@ async def test_local_reasoning_control_is_explicitly_unsupported() -> None:
                 .infer(request().model_copy(update={"reasoning": True}))
             )
     assert calls == []
+
+
+SENSITIVE_EVIDENCE: Final[list[tuple[bytes, int | None, str]]] = [
+    # A sensitive field drops its whole value, as structured redaction does.
+    (
+        b'{"api_key":"upstream-issued-private-token","data":1}',
+        None,
+        '{"api_key":"[REDACTED]","data":1',
+    ),
+    (
+        b'{"Authorization":{"nested":[1,2]},"x":true}',
+        None,
+        '{"Authorization":"[REDACTED]","x":true',
+    ),
+    (b'{"access-token":987654321,"x":null}', None, '{"access-token":"[REDACTED]","x":null'),
+    # A value cut off by the limit or by a disconnect is still dropped whole.
+    (
+        b'{"password":"upstream-issued-private-token","x":1}',
+        30,
+        '{"password":"[REDACTED]"',
+    ),
+    (
+        b'{"credential":{"a":"upstream-issued-private-token"',
+        1024,
+        '{"credential":"[REDACTED]"',
+    ),
+    # A field name that cannot be read is not trusted with its value either.
+    (
+        b'{"sec\\xret":"upstream-issued-private-token"}',
+        1024,
+        '{"[unparsed text]":"[REDACTED]"}',
+    ),
+    # A field that is not sensitive keeps its decoded value.
+    (b'{"echo":"plain text","x":1', 1024, '{"echo":"plain text","x":1'),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("body", "limit", "expected"), SENSITIVE_EVIDENCE)
+async def test_partial_evidence_drops_sensitive_field_values_whole(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, limit: int | None, expected: str
+) -> None:
+    monkeypatch.setenv("FIXTURE_INFERENCE_KEY", "sk-synthetic-inference")
+    # None cuts exactly one byte off, which is enough to make the body unparsable.
+    bounded = len(body) - 1 if limit is None else limit
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    ) as client:
+        with pytest.raises(ProviderFailure) as caught:
+            await (
+                Registry(_limited(configured(ProviderKind.ZAI), bounded), client)
+                .get("provider")
+                .infer(request())
+            )
+    assert isinstance(caught.value.raw_response, str)
+    assert caught.value.raw_response == expected
+    assert "upstream-issued" not in caught.value.raw_response

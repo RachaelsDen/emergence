@@ -197,8 +197,13 @@ async def test_oversized_response_archives_only_decoded_and_redacted_evidence(
     migrated_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TEST_E005_INFERENCE", "synthetic-b1-inference")
-    # The credential hides one letter behind a JSON escape, well inside the size limit.
-    body = b'{"echo":"synthetic-b1-\\u0069nference"' + b" " * 4096 + b"}"
+    # One credential hides a letter behind a JSON escape; the other sits in a sensitive
+    # field but is not a configured secret. Both are well inside the size limit.
+    body = (
+        b'{"echo":"synthetic-b1-\\u0069nference","api_key":"upstream-issued-private-token"'
+        + b" " * 4096
+        + b"}"
+    )
     calls: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -221,8 +226,10 @@ async def test_oversized_response_archives_only_decoded_and_redacted_evidence(
         outcome = ArchivedOutcome.model_validate_json(record.split(b"\n", 2)[2])
         assert outcome.failure is not None
         evidence = outcome.failure.raw_response
-        assert isinstance(evidence, str) and evidence.startswith('{"echo":"[REDACTED]"')
+        assert isinstance(evidence, str)
+        assert evidence.startswith('{"echo":"[REDACTED]","api_key":"[REDACTED]"')
         assert b"synthetic-b1" not in record and b"\\u0069" not in record
+        assert b"upstream-issued" not in record
         assert (await ledger.balance("p", NOW)).reserved == Decimal("0.03")
     assert calls == ["/v1/chat/completions"]
 

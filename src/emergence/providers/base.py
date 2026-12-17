@@ -17,6 +17,50 @@ from .contracts import Provider as Provider
 from .contracts import ProviderFailure as ProviderFailure
 from .wire import Completion
 
+
+def _skip_space(text: str, index: int) -> int:
+    while index < len(text) and text[index] in " \t\r\n":
+        index += 1
+    return index
+
+
+def _value_end(text: str, index: int) -> int:
+    """Index just past the JSON value starting at index, or the end of a truncated one."""
+    if text[index] == '"':
+        end = index + 1
+        while end < len(text) and text[end] != '"':
+            end += 2 if text[end] == "\\" else 1
+        return end + 1 if end < len(text) else len(text)
+    if text[index] not in "{[":
+        end = index
+        while end < len(text) and text[end] not in ",}]":
+            end += 1
+        return end
+    depth = 0
+    cursor = index
+    while cursor < len(text):
+        char = text[cursor]
+        if char == '"':
+            cursor = _value_end(text, cursor)
+            continue
+        if char in "{[":
+            depth += 1
+        elif char in "}]" and (depth := depth - 1) == 0:
+            return cursor + 1
+        cursor += 1
+    return len(text)
+
+
+def _sensitive_field(name: str) -> bool:
+    """Whether a field name marks its value as credential material when it can be read."""
+    try:
+        decoded = json.loads(f'"{name}"')
+    except ValueError:
+        # A name that cannot be read cannot be trusted to be harmless.
+        return True
+    return SECRET_FIELD.search(decoded) is not None
+
+
 # Statuses that are known not to be a successful inference, whatever the body says.
 _REJECTED: Final = frozenset({400, 401, 403, 404, 422, 429})
 
@@ -221,8 +265,24 @@ class ChatAdapter:
             while end < len(text) and text[end] != '"':
                 end += 2 if text[end] == "\\" else 1
             closed = end < len(text)
+            after = end + 1 if closed else len(text)
+            colon = _skip_space(text, after)
+            if closed and colon < len(text) and text[colon] == ":":
+                # A field name: its value gets the treatment structured redaction gives it.
+                kept.append(self._decoded_literal(text[quote + 1 : end], True))
+                kept.append(text[after : colon + 1])
+                value = _skip_space(text, colon + 1)
+                kept.append(text[colon + 1 : value])
+                if not _sensitive_field(text[quote + 1 : end]):
+                    start = value
+                elif value < len(text):
+                    kept.append('"[REDACTED]"')
+                    start = _value_end(text, value)
+                else:
+                    start = value
+                continue
             kept.append(self._decoded_literal(text[quote + 1 : end], closed))
-            start = end + 1
+            start = after
         kept.append(text[start:])
         return self._redactor.text("".join(kept))
 

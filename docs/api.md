@@ -52,7 +52,9 @@ with a repeated name becomes a list of `[name, value]` pairs whose decoded
 names and values are redacted, so every member survives as evidence. A body
 that is oversized, interrupted or not valid JSON keeps its text only after
 each complete JSON string in it has been decoded and redacted; a string that
-cannot be decoded is replaced by `[unparsed text]`.
+cannot be decoded is replaced by `[unparsed text]`. In that text a field whose
+name marks it as sensitive has its whole value redacted, exactly as a parsed
+response would.
 Any request body with a repeated JSON member is refused with
 `422 duplicate_json_member` before the operation runs. A filesystem failure
 during a request returns `503 local_storage_unavailable`.
