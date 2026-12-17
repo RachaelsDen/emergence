@@ -1,4 +1,4 @@
-"""Exact daily totals of usage, folded from the append-only ledger in insertion order."""
+"""Exact usage totals, folded from the append-only ledger in insertion order."""
 
 import json
 from collections import defaultdict
@@ -7,10 +7,11 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
 from typing import Any, Final, NamedTuple
 
-from sqlalchemy import func, select
+from sqlalchemy import Connection, func, select
 from sqlalchemy.dialects.sqlite import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from emergence.storage.counters import usage_token_totals
 from emergence.storage.models import request_reservations, usage_transactions
 from emergence.storage.usage_totals import usage_daily_totals, usage_fold_state, usage_sequence
 
@@ -21,6 +22,8 @@ _REPORT: Final = "report"
 # A report row whose scope cannot be read is kept under this source, which matches
 # every configured scope: a measured cost that cannot be placed is never dropped.
 _UNPLACED: Final = "\x00"
+_TOKEN_COLUMNS: Final = ("input_tokens", "cached_input_tokens", "output_tokens")
+_DIMENSIONS: Final = ("input", "cached_input", "output")
 
 
 class _Amounts(NamedTuple):
@@ -34,6 +37,10 @@ _ZERO: Final = _Amounts(Decimal(0), Decimal(0), Decimal(0), 0)
 
 # kind, budget period, scope source, organization, project, UTC day
 _Key = tuple[str, str, str, str, str, str]
+# model (None for a report row), whether the row belongs to a request
+_TokenKey = tuple[str | None, bool]
+# Sums per dimension; None where no count has ever been stored for the group.
+_TokenSums = list[int | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +86,11 @@ def _scope(value: str | None) -> tuple[str, str, str]:
 
 
 class _Fold:
-    """Daily totals as exact sums, grouped by kind, period, scope and UTC day."""
+    """Daily totals and token sums as exact values, grouped by kind, period, scope and day."""
 
     def __init__(self) -> None:
         self.rows: dict[_Key, _Amounts] = {}
+        self.tokens: dict[_TokenKey, _TokenSums] = {}
 
     def add(self, key: _Key, amounts: _Amounts) -> None:
         current = self.rows.get(key, _ZERO)
@@ -93,8 +101,20 @@ class _Fold:
             current.irregular + amounts.irregular,
         )
 
+    def add_tokens(self, key: _TokenKey, sums: _TokenSums) -> None:
+        current = self.tokens.setdefault(key, [None, None, None])
+        for index, value in enumerate(sums):
+            if value is not None:
+                current[index] = (current[index] or 0) + value
+
     def consume(self, row: Any) -> None:
-        """Fold one usage row of any currency the ledger accounts in."""
+        """Fold one usage row."""
+        # Observed tokens are counted whatever currency the row is accounted in.
+        counts = [getattr(row, name) for name in _TOKEN_COLUMNS]
+        if any(count is not None for count in counts):
+            self.add_tokens((row.model_id, row.request_id is not None), counts)
+        if row.currency != "USD":
+            return
         if row.request_id is None:
             if row.measured_cost is None:
                 return
@@ -119,35 +139,66 @@ class _Fold:
         )
 
 
-async def _stored(session: AsyncSession, provider: str) -> _Fold:
+# Every usage row with the admission time of its request, in insertion order.
+_PENDING = (
+    select(
+        usage_sequence.c.sequence,
+        usage_transactions,
+        request_reservations.c.created_at.label("admission"),
+    )
+    .join(usage_sequence, usage_sequence.c.usage_id == usage_transactions.c.id)
+    .outerjoin(
+        request_reservations,
+        request_reservations.c.request_id == usage_transactions.c.request_id,
+    )
+)
+
+
+async def _stored(session: AsyncSession, provider: str, *, tokens_only: bool = False) -> _Fold:
     fold = _Fold()
-    totals = usage_daily_totals.c
+    if not tokens_only:
+        totals = usage_daily_totals.c
+        rows = await session.execute(
+            select(
+                totals.kind,
+                totals.budget_period_id,
+                totals.scope_source,
+                totals.organization,
+                totals.project,
+                totals.day,
+                totals.estimated_cost,
+                totals.virtual_charge,
+                totals.measured_cost,
+                totals.irregular,
+            ).where(totals.provider_id == provider)
+        )
+        for row in rows:
+            key = (
+                row.kind,
+                row.budget_period_id,
+                row.scope_source,
+                row.organization,
+                row.project,
+                row.day,
+            )
+            fold.rows[key] = _Amounts(
+                row.estimated_cost, row.virtual_charge, row.measured_cost, row.irregular
+            )
+    tokens = usage_token_totals.c
     rows = await session.execute(
         select(
-            totals.kind,
-            totals.budget_period_id,
-            totals.scope_source,
-            totals.organization,
-            totals.project,
-            totals.day,
-            totals.estimated_cost,
-            totals.virtual_charge,
-            totals.measured_cost,
-            totals.irregular,
-        ).where(totals.provider_id == provider)
+            tokens.model_id,
+            tokens.request_usage,
+            tokens.input_tokens,
+            tokens.cached_input_tokens,
+            tokens.output_tokens,
+        ).where(tokens.provider_id == provider)
     )
     for row in rows:
-        key = (
-            row.kind,
-            row.budget_period_id,
-            row.scope_source,
-            row.organization,
-            row.project,
-            row.day,
-        )
-        fold.rows[key] = _Amounts(
-            row.estimated_cost, row.virtual_charge, row.measured_cost, row.irregular
-        )
+        fold.tokens[(row.model_id or None, bool(row.request_usage))] = [
+            int(value) if value is not None else None
+            for value in (row.input_tokens, row.cached_input_tokens, row.output_tokens)
+        ]
     return fold
 
 
@@ -163,19 +214,12 @@ async def _mark(session: AsyncSession, provider: str) -> tuple[int, int]:
 
 
 async def _pending(session: AsyncSession, provider: str, through: int) -> _Fold:
-    """Fold the USD rows appended after `through`, oldest first."""
+    """Fold the rows appended after `through`, oldest first."""
     fold = _Fold()
     stream = await session.stream(
-        select(usage_transactions, request_reservations.c.created_at.label("admission"))
-        .join(usage_sequence, usage_sequence.c.usage_id == usage_transactions.c.id)
-        .outerjoin(
-            request_reservations,
-            request_reservations.c.request_id == usage_transactions.c.request_id,
-        )
-        .where(
+        _PENDING.where(
             usage_sequence.c.provider_id == provider,
             usage_sequence.c.sequence > through,
-            usage_transactions.c.currency == "USD",
         )
         .order_by(usage_sequence.c.sequence)
         .execution_options(yield_per=512)
@@ -185,10 +229,9 @@ async def _pending(session: AsyncSession, provider: str, through: int) -> _Fold:
     return fold
 
 
-async def _store(
-    session: AsyncSession, provider: str, stored: _Fold, pending: _Fold, top: int
-) -> None:
-    """Add what was just folded to the stored totals, then advance the mark."""
+def _writes(provider: str, stored: _Fold, pending: _Fold, top: int) -> list[Any]:
+    """Statements that add what was just folded to the stored totals, then advance the mark."""
+    statements: list[Any] = []
     totals = usage_daily_totals
     identity = [
         totals.c.provider_id,
@@ -208,7 +251,7 @@ async def _store(
             current.measured + amounts.measured,
             current.irregular + amounts.irregular,
         )
-        await session.execute(
+        statements.append(
             upsert(totals)
             .values(
                 provider_id=provider,
@@ -234,7 +277,36 @@ async def _store(
             )
         )
         stored.rows[key] = merged
-    await session.execute(
+    tokens = usage_token_totals
+    for (model, request_usage), sums in pending.tokens.items():
+        current = stored.tokens.get((model, request_usage), [None, None, None])
+        merged_tokens = [
+            None
+            if current[index] is None and sums[index] is None
+            else (current[index] or 0) + (sums[index] or 0)
+            for index in range(3)
+        ]
+        statements.append(
+            upsert(tokens)
+            .values(
+                provider_id=provider,
+                model_id=model or "",
+                request_usage=int(request_usage),
+                **{
+                    name: None if value is None else str(value)
+                    for name, value in zip(_TOKEN_COLUMNS, merged_tokens, strict=True)
+                },
+            )
+            .on_conflict_do_update(
+                index_elements=[tokens.c.provider_id, tokens.c.model_id, tokens.c.request_usage],
+                set_={
+                    name: None if value is None else str(value)
+                    for name, value in zip(_TOKEN_COLUMNS, merged_tokens, strict=True)
+                },
+            )
+        )
+        stored.tokens[(model, request_usage)] = merged_tokens
+    statements.append(
         upsert(usage_fold_state)
         .values(provider_id=provider, folded_through=top)
         .on_conflict_do_update(
@@ -242,6 +314,14 @@ async def _store(
             set_={"folded_through": top},
         )
     )
+    return statements
+
+
+async def _store(
+    session: AsyncSession, provider: str, stored: _Fold, pending: _Fold, top: int
+) -> None:
+    for statement in _writes(provider, stored, pending, top):
+        await session.execute(statement)
 
 
 def _project(
@@ -290,6 +370,34 @@ async def fold_usage(session: AsyncSession, provider: str) -> None:
             )
 
 
+def fold_usage_all(connection: Connection) -> None:
+    """Fold every provider's whole history into empty totals.
+
+    The synchronous form, for the operator-run upgrade. The caller empties the totals
+    first; each provider is then folded from its first row, and registered as it goes.
+    """
+    with localcontext(prec=2048):
+        provider: str | None = None
+        pending = _Fold()
+        top = 0
+        rows = connection.execute(
+            _PENDING.order_by(
+                usage_sequence.c.provider_id, usage_sequence.c.sequence
+            ).execution_options(yield_per=512)
+        )
+        for row in rows:
+            if row.provider_id != provider:
+                if provider is not None:
+                    for statement in _writes(provider, _Fold(), pending, top):
+                        connection.execute(statement)
+                provider, pending = row.provider_id, _Fold()
+            top = row.sequence
+            pending.consume(row)
+        if provider is not None:
+            for statement in _writes(provider, _Fold(), pending, top):
+                connection.execute(statement)
+
+
 async def usage_totals(
     session: AsyncSession,
     provider: str,
@@ -317,3 +425,28 @@ async def usage_totals(
             for key, amounts in pending.rows.items():
                 stored.add(key, amounts)
         return _project(stored.rows, period, openai, scope)
+
+
+async def observed_tokens(
+    session: AsyncSession,
+) -> dict[tuple[str, str | None, bool, str], int]:
+    """Observed token totals per provider, model, source and dimension, as exact integers.
+
+    Every provider that has usage has a fold row, so this lists providers in one small
+    read and then folds, in memory, only what was appended since each one's last fold.
+    """
+    providers = await session.scalars(
+        select(usage_fold_state.c.provider_id).order_by(usage_fold_state.c.provider_id)
+    )
+    totals: dict[tuple[str, str | None, bool, str], int] = {}
+    for provider in providers:
+        fold = await _stored(session, provider, tokens_only=True)
+        through, top = await _mark(session, provider)
+        if through < top:
+            for key, sums in (await _pending(session, provider, through)).tokens.items():
+                fold.add_tokens(key, sums)
+        for (model, request_usage), sums in fold.tokens.items():
+            for dimension, value in zip(_DIMENSIONS, sums, strict=True):
+                if value is not None:
+                    totals[(provider, model, request_usage, dimension)] = value
+    return totals

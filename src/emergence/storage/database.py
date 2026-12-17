@@ -15,6 +15,8 @@ from sqlalchemy.pool import NullPool
 
 from .archive_state import AUTHORITY_TABLES as ARCHIVE_AUTHORITY
 from .archive_state import metadata as archive_metadata
+from .counters import REQUEST_TRIGGERS, SCHEMA_HEAD
+from .counters import metadata as counters_metadata
 from .gateway_state import AUTHORITY_TABLES as GATEWAY_AUTHORITY
 from .gateway_state import metadata as gateway_metadata
 from .latest_events import TRACKING_TRIGGERS as LATEST_EVENT_TRIGGERS
@@ -22,7 +24,7 @@ from .latest_events import metadata as latest_metadata
 from .models import AUTHORITY_TABLES, metadata, trigger_definitions
 from .observation_latest import TRACKING_TRIGGERS as OBSERVATION_TRIGGERS
 from .observation_latest import metadata as observation_metadata
-from .usage_totals import RESERVATION_TRIGGERS, SCHEMA_HEAD, USAGE_TRIGGERS
+from .usage_totals import RESERVATION_TRIGGERS, USAGE_TRIGGERS
 from .usage_totals import metadata as usage_metadata
 
 BUSY_TIMEOUT_MS: Final = 1000
@@ -107,6 +109,7 @@ class Database:
             *latest_metadata.sorted_tables,
             *observation_metadata.sorted_tables,
             *usage_metadata.sorted_tables,
+            *counters_metadata.sorted_tables,
         )
         authorities = (*AUTHORITY_TABLES, *GATEWAY_AUTHORITY)
         try:
@@ -133,6 +136,7 @@ class Database:
                     *OBSERVATION_TRIGGERS,
                     *USAGE_TRIGGERS,
                     *RESERVATION_TRIGGERS,
+                    *REQUEST_TRIGGERS,
                 ):
                     required[name] = sql
                 return all(definitions.get(name) == sql for name, sql in required.items())

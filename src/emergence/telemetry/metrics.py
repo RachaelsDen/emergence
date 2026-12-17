@@ -8,8 +8,10 @@ from sqlalchemy import func, select
 from emergence.config import SafeModel
 from emergence.inference.gateway import Gateway
 from emergence.resources.quota_polling import QuotaMonitor
+from emergence.resources.usage_totals import observed_tokens
 from emergence.storage.capacity import live_claims
-from emergence.storage.models import archive_outbox, requests, usage_transactions
+from emergence.storage.counters import request_counts
+from emergence.storage.models import archive_outbox
 
 
 class StorageStatus(SafeModel):
@@ -98,10 +100,10 @@ async def render_metrics(gateway: Gateway, monitor: QuotaMonitor, timing: Infere
         _sample("emergence_archive_delivered_records", storage.archived_records),
     ]
     async with gateway.database.session() as session:
+        # Both totals are kept current with the ledger, so a scrape reads one row per
+        # model and group instead of grouping every request and streaming every charge.
         counts = await session.execute(
-            select(
-                requests.c.provider_id, requests.c.model_id, func.count().label("total")
-            ).group_by(requests.c.provider_id, requests.c.model_id)
+            select(request_counts.c.provider_id, request_counts.c.model_id, request_counts.c.total)
         )
         for row in counts:
             lines.append(
@@ -112,28 +114,7 @@ async def render_metrics(gateway: Gateway, monitor: QuotaMonitor, timing: Infere
                     model=row.model_id,
                 )
             )
-        usage = await session.stream(
-            select(
-                usage_transactions.c.provider_id,
-                usage_transactions.c.model_id,
-                usage_transactions.c.request_id.is_not(None).label("request_usage"),
-                usage_transactions.c.input_tokens,
-                usage_transactions.c.cached_input_tokens,
-                usage_transactions.c.output_tokens,
-            ).execution_options(yield_per=512)
-        )
-        # Each stored counter fits SQLite's signed integer type; its sum
-        # need not. Stream rows and use Python's exact, unbounded integers.
-        tokens: dict[tuple[str, str | None, bool, str], int] = {}
-        async for row in usage:
-            for dimension, count in (
-                ("input", row.input_tokens),
-                ("cached_input", row.cached_input_tokens),
-                ("output", row.output_tokens),
-            ):
-                if count is not None:
-                    key = (row.provider_id, row.model_id, row.request_usage, dimension)
-                    tokens[key] = tokens.get(key, 0) + count
+        tokens = await observed_tokens(session)
         for (provider, model, request_usage, dimension), count in sorted(
             tokens.items(), key=lambda item: (item[0][0], item[0][1] or "", *item[0][2:])
         ):

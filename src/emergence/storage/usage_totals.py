@@ -23,8 +23,6 @@ from .models import providers, request_reservations, usage_transactions
 
 metadata: Final = MetaData()
 
-SCHEMA_HEAD: Final = "0007_usage_totals"
-
 # The reservation events after which a hold may still settle: everything but the two
 # final ones. Only these are indexed, so reading the holds that still count costs what
 # is open rather than a pass over every request ever admitted.
@@ -94,7 +92,11 @@ USAGE_TRIGGERS: Final = (
         "BEGIN "
         "INSERT INTO usage_sequence (provider_id, sequence, usage_id) "
         "VALUES (NEW.provider_id, (SELECT coalesce(max(sequence), 0) + 1 FROM usage_sequence "
-        "WHERE provider_id = NEW.provider_id), NEW.id); END",
+        "WHERE provider_id = NEW.provider_id), NEW.id); "
+        # Register the provider with its first row: a reader can then find every provider
+        # that has usage without scanning the sequence.
+        "INSERT INTO usage_fold_state (provider_id, folded_through) "
+        "VALUES (NEW.provider_id, 0) ON CONFLICT (provider_id) DO NOTHING; END",
     ),
 )
 
@@ -105,6 +107,8 @@ SEQUENCE_BACKFILL: Final = (
 )
 
 # Derived, never authority: the last sequence number folded into a provider's totals.
+# A row exists for every provider that has usage: the trigger registers the first row,
+# and a fold creates the rest, so readers can list such providers without a scan.
 usage_fold_state: Final = Table(
     "usage_fold_state",
     metadata,

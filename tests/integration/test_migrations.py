@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from emergence.storage.admission_indexes import ADMISSION_INDEXES
+from emergence.storage.audit_index import AUDIT_INDEX
 from emergence.storage.database import Database
 from emergence.storage.latest_events import request_live_index
 from emergence.storage.usage_totals import active_holds, reservation_hold_index
@@ -69,6 +70,7 @@ async def test_wal_allows_writes_with_a_reader_and_is_required_for_readiness(
         "missing_applicable_trigger",
         "missing_usage_trigger",
         "missing_reservation_trigger",
+        "missing_request_trigger",
     ],
 )
 async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: str) -> None:
@@ -83,6 +85,7 @@ async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: st
         "missing_applicable_trigger": "DROP TRIGGER quota_observations_track_applicable",
         "missing_usage_trigger": "DROP TRIGGER usage_transactions_sequence",
         "missing_reservation_trigger": "DROP TRIGGER reservation_events_track_latest",
+        "missing_request_trigger": "DROP TRIGGER requests_count",
     }
     async with Database(migrated_path) as database:
         assert await database.readiness()
@@ -171,6 +174,7 @@ def test_admission_indexes_exist_after_upgrade_and_survive_a_round_trip(
     expected = {name for name, _ in ADMISSION_INDEXES} | {
         request_live_index.name,
         reservation_hold_index.name,
+        AUDIT_INDEX[0],
     }
 
     def present() -> set[str]:
@@ -369,7 +373,11 @@ def test_usage_totals_upgrade_numbers_existing_rows_per_provider(
         ("q", 1, "elsewhere"),
     ]
     with closing(sqlite3.connect(path)) as connection:
-        assert connection.execute("SELECT * FROM usage_fold_state").fetchall() == []
+        # The upgrade folded each provider's history itself: nothing is left for the
+        # first start to catch up.
+        assert connection.execute(
+            "SELECT provider_id, folded_through FROM usage_fold_state ORDER BY provider_id"
+        ).fetchall() == [("p", 3), ("q", 1)]
     # From here on the trigger numbers each append, whichever code path wrote it.
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(statement, ("fourth", "fourth", "p"))
@@ -380,13 +388,69 @@ def test_usage_totals_upgrade_numbers_existing_rows_per_provider(
         names = (
             "'usage_sequence', 'usage_fold_state', 'usage_daily_totals', "
             "'reservation_latest_events', 'usage_transactions_sequence', "
-            "'reservation_events_track_latest', 'ix_reservation_latest_events_open'"
+            "'reservation_events_track_latest', 'ix_reservation_latest_events_open', "
+            "'request_counts', 'usage_token_totals', 'requests_count', "
+            "'ix_audit_events_action'"
         )
         assert connection.execute(
             f"SELECT count(*) FROM sqlite_schema WHERE name IN ({names})"
         ).fetchone() == (0,)
     command.upgrade(config, "head")
     assert ("p", 4, "fourth") in numbered() and ("q", 2, "later") in numbered()
+
+
+def test_counters_upgrade_counts_existing_requests_and_folds_every_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "counters.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    charge = (
+        "INSERT INTO usage_transactions (id, reconciliation_id, request_id, provider_id, model_id, "
+        "currency, input_tokens, output_tokens, occurred_at) VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, "
+        "'2026-11-20T00:00:00.000000+00:00')"
+    )
+
+    def rows(statement: str) -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute(statement).fetchall()
+
+    command.upgrade(config, "0008_audit_index")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO providers VALUES ('p', 'openai')")
+        connection.execute("INSERT INTO models VALUES ('p', 'm', 'upstream-m')")
+        for index in range(3):
+            connection.execute(
+                "INSERT INTO requests VALUES (?, 's', ?, ?, 'p', 'm', NULL, NULL, 't')",
+                (f"r{index}", f"r{index}", "a" * 64),
+            )
+        for index, tokens in enumerate((5, 7)):
+            connection.execute(charge, (f"u{index}", f"u{index}", f"r{index}", "p", "m", tokens, 1))
+        # A database that had already folded its usage at revision 0007.
+        connection.execute("UPDATE usage_fold_state SET folded_through = 2 WHERE provider_id = 'p'")
+    command.upgrade(config, "head")
+    assert rows("SELECT provider_id, model_id, total FROM request_counts") == [("p", "m", 3)]
+    assert rows(
+        "SELECT provider_id, model_id, request_usage, input_tokens, output_tokens "
+        "FROM usage_token_totals"
+    ) == [("p", "m", 1, "12", "2")]
+    # The upgrade folded the history itself: the first start has nothing to catch up.
+    assert rows("SELECT provider_id, folded_through FROM usage_fold_state") == [("p", 2)]
+    # From here on each request is counted as it is admitted.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO requests VALUES ('later', 's', 'later', '"
+            + "a" * 64
+            + "', 'p', 'm', NULL, NULL, 't')"
+        )
+    assert rows("SELECT total FROM request_counts") == [(4,)]
+    command.downgrade(config, "0008_audit_index")
+    assert rows(
+        "SELECT count(*) FROM sqlite_schema WHERE name IN "
+        "('request_counts', 'usage_token_totals', 'requests_count')"
+    ) == [(0,)]
+    command.upgrade(config, "head")
+    assert rows("SELECT total FROM request_counts") == [(4,)]
 
 
 def test_upgrade_keeps_the_holds_that_were_open_at_the_time(
