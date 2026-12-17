@@ -81,9 +81,14 @@ class Database:
                     await connection.exec_driver_sql("PRAGMA query_only = ON")
                 await connection.exec_driver_sql("BEGIN IMMEDIATE" if writable else "BEGIN")
             await checkpoint_if_cancelled()
-            yield session
+            # The unit also runs to completion under a shield. A cancellation reaching a
+            # statement in flight makes SQLAlchemy treat the connection as dead, stop its
+            # thread and abandon its own shielded close, which then waits for that thread
+            # forever. Cancellation is honoured below instead, before anything is committed.
+            with CancelScope(shield=True):
+                yield session
+            await checkpoint_if_cancelled()
             if writable:
-                await checkpoint_if_cancelled()
                 with CancelScope(shield=True):
                     await session.commit()
         finally:

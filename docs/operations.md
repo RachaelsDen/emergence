@@ -61,6 +61,9 @@ target unit is installed.
    stop emergence.service` or `systemctl restart emergence.service`; do not
    start a second core writer. Wait for exit before state maintenance; check
    readiness, resource/backlog status and unresolved requests on restart.
+   A database unit that is mid-statement at shutdown finishes first, within
+   the one-second lock wait; a unit whose task was cancelled is rolled back
+   rather than committed, so a stopped core leaves no half-applied unit.
 
 The unit runs the venv executable directly with `/opt/emergence` as its
 working directory. `StateDirectory=emergence` leaves local state writable
