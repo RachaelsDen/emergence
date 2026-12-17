@@ -36,7 +36,6 @@ from ._operational import (
     metadata as metadata,
 )
 
-SCHEMA_HEAD: Final = "0001_operational_state"
 AUTHORITY_TABLES: Final = (
     providers,
     models,
