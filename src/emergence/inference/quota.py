@@ -1,14 +1,17 @@
 """Known-capacity and freshness admission under the caller's SQLite writer."""
 
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
+from typing import Any, Final
 
-from sqlalchemy import func, select
+from sqlalchemy import Row, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from emergence.config import QuotaPolicy, Settings
 from emergence.inference.errors import GatewayError
 from emergence.inference.schemas import InferenceRequest
+from emergence.resources.pricing import stamp
 from emergence.storage.capacity import live_claims
 from emergence.storage.gateway_state import request_capacity
 from emergence.storage.models import (
@@ -18,6 +21,82 @@ from emergence.storage.models import (
     requests,
     usage_transactions,
 )
+
+# Units whose need is counted against commitments made since the observation.
+_COUNTED_UNITS: Final = frozenset(
+    {"requests", "request", "calls", "call", "tokens", "token", "USD"}
+)
+
+
+def _expired(row: Row[Any], now: datetime) -> bool:
+    return (
+        row.resets_at is not None
+        and row.unit != "USD"
+        and datetime.fromisoformat(row.resets_at) <= now
+    )
+
+
+async def _commitments(
+    session: AsyncSession, provider: str, since: datetime, active: set[str]
+) -> Sequence[Row[Any]]:
+    """Commitments that can count against an observation taken at `since` or later.
+
+    History is narrowed in SQL to requests admitted or settled since then, plus the
+    active claims, so admission never reads a provider's whole past. The margin keeps
+    timestamps stored without microseconds inside the window; the exact comparison
+    is made by the caller.
+    """
+    bound = stamp(since - timedelta(seconds=1))
+    narrowed = [
+        select(request_capacity.c.request_id.label("request_id")).where(
+            request_capacity.c.created_at >= bound
+        ),
+        select(usage_transactions.c.request_id.label("request_id")).where(
+            usage_transactions.c.occurred_at >= bound,
+            usage_transactions.c.request_id.is_not(None),
+        ),
+    ]
+    if active:
+        narrowed.append(
+            select(request_capacity.c.request_id.label("request_id")).where(
+                request_capacity.c.request_id.in_(sorted(active))
+            )
+        )
+    dispatched = (
+        select(request_events.c.id)
+        .where(
+            request_events.c.request_id == request_capacity.c.request_id,
+            request_events.c.kind == "dispatched",
+        )
+        .exists()
+    )
+    # The provider is filtered after the window, so the planner narrows by time first.
+    return (
+        await session.execute(
+            select(
+                request_capacity,
+                func.coalesce(
+                    usage_transactions.c.estimated_cost, request_reservations.c.amount
+                ).label("committed_usd"),
+                usage_transactions.c.occurred_at.label("settled_at"),
+                dispatched.label("was_dispatched"),
+            )
+            .join(requests, requests.c.id == request_capacity.c.request_id)
+            .outerjoin(
+                request_reservations,
+                request_reservations.c.request_id == request_capacity.c.request_id,
+            )
+            .outerjoin(
+                usage_transactions,
+                usage_transactions.c.reconciliation_id
+                == "request:" + request_capacity.c.request_id,
+            )
+            .where(
+                requests.c.provider_id == provider,
+                request_capacity.c.request_id.in_(narrowed[0].union_all(*narrowed[1:])),
+            )
+        )
+    ).all()
 
 
 async def check_quota(
@@ -57,44 +136,23 @@ async def check_quota(
     for resource, row in latest_rows.items():
         if row.remaining is not None or row.quota_limit is not None or row.status == "unavailable":
             rows.setdefault(resource, row)
-    claims = await live_claims(session)
-    active = {claim.request_id for claim in claims}
-    commitments = (
-        await session.execute(
-            select(
-                request_capacity,
-                func.coalesce(
-                    usage_transactions.c.estimated_cost, request_reservations.c.amount
-                ).label("committed_usd"),
-                usage_transactions.c.occurred_at.label("settled_at"),
-                select(request_events.c.id)
-                .where(
-                    request_events.c.request_id == request_capacity.c.request_id,
-                    request_events.c.kind == "dispatched",
-                )
-                .exists()
-                .label("was_dispatched"),
-            )
-            .join(requests, requests.c.id == request_capacity.c.request_id)
-            .outerjoin(
-                request_reservations,
-                request_reservations.c.request_id == request_capacity.c.request_id,
-            )
-            .outerjoin(
-                usage_transactions,
-                usage_transactions.c.reconciliation_id
-                == "request:" + request_capacity.c.request_id,
-            )
-            .where(requests.c.provider_id == invocation.provider)
-        )
-    ).all()
+    # Only observations whose need is counted against commitments make history worth
+    # reading; an availability check, or nothing applicable, loads none of it.
+    counted = [
+        row
+        for row in rows.values()
+        if row.unit in _COUNTED_UNITS
+        and not (_expired(row, now) and config.quota_policy is QuotaPolicy.LOCAL_LIMITS_ONLY)
+    ]
+    commitments: Sequence[Row[Any]] = []
+    active: set[str] = set()
+    if counted:
+        active = {claim.request_id for claim in await live_claims(session)}
+        since = min(datetime.fromisoformat(row.observed_at) for row in counted)
+        commitments = await _commitments(session, invocation.provider, since, active)
     has_capacity = False
     for row in rows.values():
-        expired = (
-            row.resets_at is not None
-            and row.unit != "USD"
-            and datetime.fromisoformat(row.resets_at) <= now
-        )
+        expired = _expired(row, now)
         if expired and config.quota_policy is QuotaPolicy.LOCAL_LIMITS_ONLY:
             continue
         remaining = (
