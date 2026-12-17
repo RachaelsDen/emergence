@@ -1,5 +1,7 @@
 name: Offline checks
-'on': [push, pull_request]
+# One run per pull request update. A pull_request run already tests the branch merged
+# into its base, so a second run on the push added time without adding evidence.
+'on': [pull_request]
 
 permissions:
   contents: read
