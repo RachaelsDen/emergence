@@ -53,6 +53,16 @@ reservation_hold_index: Final = Index(
     sqlite_where=text(f"kind IN ({HOLD_KINDS_SQL})"),
 )
 
+# Filled on upgrade from the events that predate the table: the ranking the balance
+# used to run, run once. A hold open at upgrade time must not vanish from the balance.
+RESERVATION_REBUILD: Final = (
+    "INSERT INTO reservation_latest_events (request_id, sequence, kind) "
+    "SELECT request_id, sequence, kind FROM ("
+    "SELECT request_id, sequence, kind, "
+    "row_number() OVER (PARTITION BY request_id ORDER BY sequence DESC) AS rank "
+    "FROM reservation_events) AS ranked WHERE rank = 1"
+)
+
 RESERVATION_TRIGGERS: Final = (
     (
         "reservation_events_track_latest",

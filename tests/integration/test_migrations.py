@@ -1,5 +1,7 @@
+import asyncio
 import sqlite3
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ from sqlalchemy.exc import OperationalError
 from emergence.storage.admission_indexes import ADMISSION_INDEXES
 from emergence.storage.database import Database
 from emergence.storage.latest_events import request_live_index
-from emergence.storage.usage_totals import reservation_hold_index
+from emergence.storage.usage_totals import active_holds, reservation_hold_index
 
 PROJECT = Path(__file__).resolve().parents[2]
 
@@ -385,3 +387,84 @@ def test_usage_totals_upgrade_numbers_existing_rows_per_provider(
         ).fetchone() == (0,)
     command.upgrade(config, "head")
     assert ("p", 4, "fourth") in numbered() and ("q", 2, "later") in numbered()
+
+
+def test_upgrade_keeps_the_holds_that_were_open_at_the_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Revision 0007 replaces a scan of every hold with a kept table. A hold that was
+    open before the upgrade must be in that table, or the balance forgets it."""
+    path = tmp_path / "open-holds.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    command.upgrade(config, "0006_observation_latest")
+    when = "2026-11-20T00:00:00.000000+00:00"
+    lifetimes = (
+        ("reserved",),
+        ("reserved", "dispatched"),
+        ("reserved", "settled"),
+        ("reserved", "released"),
+        ("reserved", "dispatched", "ambiguous"),
+    )
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO providers VALUES ('p', 'openai')")
+        connection.execute("INSERT INTO models VALUES ('p', 'm', 'upstream')")
+        connection.execute(
+            "INSERT INTO budget_periods VALUES ('b', 'p', 'USD', "
+            "'2026-11-01T00:00:00.000000+00:00', '2026-12-01T00:00:00.000000+00:00', "
+            "'UTC', '100')"
+        )
+        connection.execute(
+            "INSERT INTO price_versions VALUES "
+            "('v', 'p', 'm', '2026-01-01T00:00:00.000000+00:00', 'USD')"
+        )
+        for index, kinds in enumerate(lifetimes):
+            identity = f"hold-{index}"
+            connection.execute(
+                "INSERT INTO requests VALUES (?, 's', ?, ?, 'p', 'm', NULL, NULL, 't')",
+                (identity, identity, "a" * 64),
+            )
+            connection.execute(
+                "INSERT INTO request_reservations VALUES (?, 'p', 'm', 'USD', 'b', 'v', ?, ?)",
+                (identity, f"{index + 1}.00", when),
+            )
+            for sequence, kind in enumerate(kinds):
+                settled = identity if kind == "settled" else None
+                usage = f"usage-{index}" if kind == "settled" else None
+                if usage is not None:
+                    connection.execute(
+                        "INSERT INTO usage_transactions (id, reconciliation_id, request_id, "
+                        "provider_id, model_id, budget_period_id, currency, occurred_at) "
+                        "VALUES (?, ?, ?, 'p', 'm', 'b', 'USD', ?)",
+                        (usage, usage, identity, when),
+                    )
+                connection.execute(
+                    "INSERT INTO reservation_events (request_id, sequence, kind, "
+                    "settled_request_id, usage_transaction_id, occurred_at) "
+                    "VALUES (?, ?, ?, ?, ?, 't')",
+                    (identity, sequence, kind, settled, usage),
+                )
+
+    async def open_holds() -> set[tuple[str, Decimal]]:
+        async with Database(path) as database, database.session() as session:
+            return set(await active_holds(session, "p", None))
+
+    command.upgrade(config, "head")
+    with closing(sqlite3.connect(path)) as connection:
+        kept = sorted(
+            connection.execute(
+                "SELECT request_id, sequence, kind FROM reservation_latest_events"
+            ).fetchall()
+        )
+    assert kept == [
+        ("hold-0", 0, "reserved"),
+        ("hold-1", 1, "dispatched"),
+        ("hold-2", 1, "settled"),
+        ("hold-3", 1, "released"),
+        ("hold-4", 2, "ambiguous"),
+    ]
+    assert asyncio.run(open_holds()) == {
+        ("b", Decimal("1.00")),
+        ("b", Decimal("2.00")),
+        ("b", Decimal("5.00")),
+    }

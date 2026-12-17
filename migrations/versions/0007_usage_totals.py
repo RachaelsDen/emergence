@@ -4,6 +4,7 @@ from alembic import op
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from emergence.storage.usage_totals import (
+    RESERVATION_REBUILD,
     RESERVATION_TRIGGERS,
     SEQUENCE_BACKFILL,
     USAGE_TRIGGERS,
@@ -25,6 +26,8 @@ def upgrade() -> None:
     for _, statement in (*USAGE_TRIGGERS, *RESERVATION_TRIGGERS):
         op.execute(statement)
     op.execute(SEQUENCE_BACKFILL)
+    # Holds open at upgrade time stay in the balance.
+    op.execute(RESERVATION_REBUILD)
     # The totals themselves are left for the next start to fold: they are exact decimal
     # sums, which only Python can keep, and startup does it before any admission.
 
