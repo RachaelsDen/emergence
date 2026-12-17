@@ -8,6 +8,7 @@ from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
+from emergence.storage.admission_indexes import ADMISSION_INDEXES
 from emergence.storage.database import Database
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -144,3 +145,26 @@ def test_archive_destination_upgrade_binds_existing_acknowledgements_once(
         ):
             with pytest.raises(sqlite3.IntegrityError, match="append-only authority"):
                 connection.execute(f"INSERT OR REPLACE INTO archive_destination VALUES {values}")
+
+
+def test_admission_indexes_exist_after_upgrade_and_survive_a_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "indexes.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    expected = {name for name, _ in ADMISSION_INDEXES}
+
+    def present() -> set[str]:
+        with closing(sqlite3.connect(path)) as connection:
+            rows = connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'ix_%'"
+            )
+            return {name for (name,) in rows}
+
+    command.upgrade(config, "head")
+    assert present() == expected
+    command.downgrade(config, "0003_archive_destination")
+    assert present() == set()
+    command.upgrade(config, "head")
+    assert present() == expected

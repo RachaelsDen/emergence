@@ -13,8 +13,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from .admission_indexes import SCHEMA_HEAD
 from .archive_state import AUTHORITY_TABLES as ARCHIVE_AUTHORITY
-from .archive_state import SCHEMA_HEAD
 from .archive_state import metadata as archive_metadata
 from .gateway_state import AUTHORITY_TABLES as GATEWAY_AUTHORITY
 from .gateway_state import metadata as gateway_metadata

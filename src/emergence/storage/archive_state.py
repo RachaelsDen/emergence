@@ -8,7 +8,6 @@ from ._schema_types import hex_digest
 from .models import archive_references
 
 metadata: Final = MetaData()
-SCHEMA_HEAD: Final = "0003_archive_destination"
 
 # The first record verified on the archive destination. Recovery trusts prior
 # acknowledgements only while the configured archive still holds this record.
