@@ -1,8 +1,9 @@
 """Synthetic wire fixtures test normalization, feature admission, and error semantics."""
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 import httpx
 import pytest
@@ -451,17 +452,25 @@ async def test_oversized_known_rejection_keeps_its_status_and_bounded_evidence()
     assert caught.value.raw_response == "x" * 16
 
 
+DUPLICATE_EVIDENCE: Final[list[tuple[int, bytes, JsonValue]]] = [
+    (200, b'{"usage":{},"usage":null}', [["usage", {}], ["usage", None]]),
+    (
+        200,
+        rb'{"usage":{"prompt_tokens":1,"prompt_\u0074okens":2}}',
+        {"usage": [["prompt_tokens", 1], ["prompt_tokens", 2]]},
+    ),
+    (
+        429,
+        b'{"error":{"code":"rate_limit","code":"insufficient_quota"}}',
+        {"error": [["code", "rate_limit"], ["code", "insufficient_quota"]]},
+    ),
+]
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("status", "body"),
-    [
-        (200, b'{"usage":{},"usage":null}'),
-        (200, rb'{"usage":{"prompt_tokens":1,"prompt_\u0074okens":2}}'),
-        (429, b'{"error":{"code":"rate_limit","code":"insufficient_quota"}}'),
-    ],
-)
-async def test_duplicate_members_preserve_conflicting_text_as_ambiguous_evidence(
-    status: int, body: bytes
+@pytest.mark.parametrize(("status", "body", "evidence"), DUPLICATE_EVIDENCE)
+async def test_duplicate_members_keep_every_member_as_ambiguous_evidence(
+    status: int, body: bytes, evidence: JsonValue
 ) -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(status, content=body))
@@ -469,7 +478,68 @@ async def test_duplicate_members_preserve_conflicting_text_as_ambiguous_evidence
         with pytest.raises(ProviderFailure, match="provider_schema_error") as caught:
             await Registry(configured(ProviderKind.ZAI), client).get("provider").infer(request())
     assert caught.value.ambiguous
-    assert caught.value.raw_response == body.decode()
+    assert caught.value.raw_response == evidence
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("credential_field", [False, True], ids=["value", "credential-field"])
+async def test_duplicate_member_evidence_redacts_decoded_and_escaped_credentials(
+    monkeypatch: pytest.MonkeyPatch, credential_field: bool
+) -> None:
+    secret = "sk-synthetic-inference"
+    monkeypatch.setenv("FIXTURE_INFERENCE_KEY", secret)
+    # The credential is split by a JSON escape, so matching the raw text would miss it.
+    name = "api_key" if credential_field else "echo"
+    body = f'{{"{name}":"sk-synthetic-\\u0069nference","{name}":"{secret}"}}'.encode()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    ) as client:
+        with pytest.raises(ProviderFailure, match="provider_schema_error") as caught:
+            await Registry(configured(ProviderKind.ZAI), client).get("provider").infer(request())
+    evidence = caught.value.raw_response
+    assert evidence == [[name, "[REDACTED]"], [name, "[REDACTED]"]]
+    archived = json.dumps(evidence).encode()
+    assert b"synthetic" not in archived and b"\\u0069" not in archived
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status", "code", "ambiguous"),
+    [
+        (429, "provider_rejected", False),
+        (403, "provider_rejected", False),
+        (200, "provider_transport_error", True),
+        (500, "provider_transport_error", True),
+    ],
+)
+@pytest.mark.parametrize("failure", ["disconnect", "stall"])
+async def test_interrupted_body_keeps_the_rejection_meaning_of_its_status(
+    status: int, code: str, ambiguous: bool, failure: str
+) -> None:
+    base = configured(ProviderKind.ZAI)
+    settings = base.model_copy(
+        update={
+            "providers": {
+                "provider": base.providers["provider"].model_copy(update={"timeout_seconds": 0.05})
+            }
+        }
+    )
+
+    class BrokenBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'{"error":"partial'
+            if failure == "stall":
+                await sleep_forever()
+            raise httpx.ReadError("synthetic disconnect during the body")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(status, stream=BrokenBody()))
+    ) as client:
+        with pytest.raises(ProviderFailure, match=code) as caught:
+            await Registry(settings, client).get("provider").infer(request())
+    assert caught.value.ambiguous is ambiguous
+    assert caught.value.status_code == (status if not ambiguous else None)
+    assert caught.value.raw_response == '{"error":"partial'
 
 
 @pytest.mark.anyio

@@ -47,8 +47,9 @@ Provider names must be a single URL-safe segment: use letters, digits, `-`,
 In inference `raw_response` and `raw_usage`, fractional or exponent-form JSON
 numbers are preserved as decimal strings to retain their exact digits.
 Normalized token counts remain integers. A provider response with repeated
-JSON members is kept as redacted JSON text rather than an object, so both
-members survive as evidence.
+JSON members is kept as an ordered structure rather than an object: an object
+with a repeated name becomes a list of `[name, value]` pairs whose decoded
+names and values are redacted, so every member survives as evidence.
 Any request body with a repeated JSON member is refused with
 `422 duplicate_json_member` before the operation runs. A filesystem failure
 during a request returns `503 local_storage_unavailable`.

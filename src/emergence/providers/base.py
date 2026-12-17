@@ -9,7 +9,7 @@ from pydantic import JsonValue, SecretStr, TypeAdapter
 
 from emergence.config import ModelConfig, ProviderConfig, ProviderKind, Settings
 from emergence.inference.schemas import InferenceRequest, InferenceResult, TokenUsage
-from emergence.telemetry.logging import Redactor
+from emergence.telemetry.logging import SECRET_FIELD, Redactor
 
 from .contracts import FeatureBound as FeatureBound
 from .contracts import Provider as Provider
@@ -181,9 +181,35 @@ class ChatAdapter:
                 headers["OpenAI-Project"] = self.config.project
         return headers
 
+    def _ordered_members(self, pairs: list[tuple[str, JsonValue]]) -> JsonValue:
+        """Evidence for one decoded object; a repeated name keeps its members as pairs."""
+        members = [(self._redactor.text(name), value) for name, value in pairs]
+        if len({name for name, _ in members}) != len(members):
+            return [
+                [name, "[REDACTED]" if SECRET_FIELD.search(name) else value]
+                for name, value in members
+            ]
+        return dict(members)
+
+    def _conflicting_evidence(self, content: bytes) -> JsonValue:
+        """Ordered evidence for a body with repeated members, with decoded content redacted."""
+        try:
+            ordered: JsonValue = json.loads(
+                content,
+                object_pairs_hook=self._ordered_members,
+                parse_float=str,
+                parse_constant=_reject_nonfinite,
+            )
+        except (ValueError, RecursionError):
+            # None of it can be shown safely, so none of it is kept.
+            return None
+        return self._redactor.value(ordered)
+
     async def infer(self, request: InferenceRequest) -> InferenceResult:
         model = self.preflight(request, cost_enforced=False)
         body = bytearray()
+        # Set once the headers arrive, so a failed body read can keep what they proved.
+        status_code: int | None = None
         try:
             with fail_after(self.config.timeout_seconds):
                 async with self._client.stream(
@@ -233,10 +259,14 @@ class ChatAdapter:
                             append(chunk)
                     content = bytes(body)
         except (TimeoutError, httpx.RequestError):
+            evidence = self._redactor.text(body.decode("utf-8", errors="replace"))
+            if status_code in _REJECTED:
+                # The headers already proved the rejection; an unreadable body changes nothing.
+                raise ProviderFailure(
+                    "provider_rejected", status_code=status_code, raw_response=evidence
+                ) from None
             raise ProviderFailure(
-                "provider_transport_error",
-                ambiguous=True,
-                raw_response=self._redactor.text(body.decode("utf-8", errors="replace")),
+                "provider_transport_error", ambiguous=True, raw_response=evidence
             ) from None
         wire: JsonValue = None
         try:
@@ -251,12 +281,13 @@ class ChatAdapter:
             wire = self._redactor.value(TypeAdapter(JsonValue).validate_json(content))
             raw = self._redactor.value(parsed)
         except DuplicateMember:
-            # Preserve both members as redacted text, not a collapsed object.
+            # Keep every member as evidence, but only as decoded names and values the
+            # redactor has seen: raw text can hide a credential inside JSON escapes.
             raise ProviderFailure(
                 "provider_schema_error",
                 ambiguous=True,
                 status_code=status_code,
-                raw_response=self._redactor.text(content.decode("utf-8", errors="replace")),
+                raw_response=self._conflicting_evidence(content),
             ) from None
         except (ValueError, RecursionError):
             raw = self._redactor.text(content.decode("utf-8", errors="replace"))

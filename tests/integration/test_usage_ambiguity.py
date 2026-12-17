@@ -110,10 +110,11 @@ async def test_invalid_wire_response_preserves_hold_and_replays_without_dispatch
         "usage": wire_usage,
         "credential_echo": "synthetic-b1-inference",
     }
+    # The echoed credential hides one letter behind a JSON escape inside repeated members.
     duplicate_usage = (
         '{"model":"configured-model","choices":[{"message":{"content":"answer"}}],'
         '"usage":{"prompt_tokens":1,"prompt_tokens":5,"completion_tokens":3},'
-        '"credential_echo":"synthetic-b1-inference"}'
+        '"credential_echo":"synthetic-b1-\\u0069nference"}'
     )
     calls: list[str] = []
 
@@ -152,10 +153,13 @@ async def test_invalid_wire_response_preserves_hold_and_replays_without_dispatch
         outcome = ArchivedOutcome.model_validate_json(record.split(b"\n", 2)[2])
         assert outcome.failure is not None
         if defect == "duplicate-usage":
-            assert outcome.failure.raw_response == duplicate_usage.replace(
-                "synthetic-b1-inference", "[REDACTED]"
-            )
-            assert b"synthetic-b1-inference" not in record
+            assert outcome.failure.raw_response == {
+                "model": "configured-model",
+                "choices": [{"message": {"content": "answer"}}],
+                "usage": [["prompt_tokens", 1], ["prompt_tokens", 5], ["completion_tokens", 3]],
+                "credential_echo": "[REDACTED]",
+            }
+            assert b"synthetic-b1" not in record and b"\\u0069" not in record
         elif defect != "compressed-body":
             assert outcome.failure.raw_response == {**payload, "credential_echo": "[REDACTED]"}
             assert b"synthetic-b1-inference" not in record
