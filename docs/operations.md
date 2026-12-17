@@ -70,7 +70,11 @@ target unit is installed.
    `reservation_latest_events` holds each reservation's latest event, so a balance
    is read from a handful of rows instead of replaying every transaction. Startup
    brings the totals up to date before the first admission; rebuild them the same
-   way from `0006_observation_latest`.
+   way from `0006_observation_latest`. Do not run `ANALYZE`, or a tool that does,
+   against the core database. Every statement is planned without statistics.
+   Statistics left on a young database describe tables of one row, and from then on
+   each append scans its whole table to guard against a duplicate. Startup drops any
+   it finds.
 5. Install `deploy/systemd/emergence.service` under
    `/etc/systemd/system/`. Run `systemctl daemon-reload`, then
    `systemctl enable --now emergence.service`. Check

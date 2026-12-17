@@ -27,7 +27,7 @@ from emergence.resources.pricing import stamp
 from emergence.resources.schemas import utc_now
 from emergence.storage.archive import RecordKey, Spool, SpoolError
 from emergence.storage.capacity import live_claims
-from emergence.storage.database import Database
+from emergence.storage.database import Database, disregard_planner_statistics
 from emergence.storage.gateway_state import request_capacity
 from emergence.storage.models import (
     audit_events,
@@ -60,6 +60,8 @@ class Gateway:
 
     async def initialize(self) -> None:
         """Run once before accepting traffic in the single core process."""
+        async with self.database.write() as session:
+            await disregard_planner_statistics(session)
         await self.ledger.initialize()
         await self.recover()
 

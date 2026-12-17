@@ -138,3 +138,16 @@ class Database:
                 return all(definitions.get(name) == sql for name, sql in required.items())
         except SQLAlchemyError:
             return False
+
+
+async def disregard_planner_statistics(session: AsyncSession) -> None:
+    """Drop SQLite planner statistics, which only a tool outside this core creates.
+
+    Every statement here is planned to be right without them. Left on a young database
+    and never refreshed, they describe tables of a single row: the planner then scans a
+    whole table to guard each append, and every insert grows slower with the table. The
+    connection that runs this keeps whatever it has loaded; each later session opens a
+    new connection.
+    """
+    for table in ("sqlite_stat1", "sqlite_stat4"):
+        await session.execute(text(f"DROP TABLE IF EXISTS {table}"))
