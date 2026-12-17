@@ -1,6 +1,7 @@
 """Parse an operator's live selection before opening a network client."""
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Annotated
@@ -8,6 +9,10 @@ from typing import Annotated
 from pydantic import Field, TypeAdapter, ValidationError
 
 from emergence.config import ProviderKind, SafeModel, Settings
+from emergence.providers.base import isolated_inference_credential
+from emergence.providers.contracts import ProviderFailure
+from emergence.resources.reporting_credentials import reporting_credential
+from emergence.resources.schemas import ReportingError, ReportingIssue
 
 
 class LiveConfigurationError(Exception):
@@ -66,6 +71,23 @@ class LiveOptions(SafeModel):
         selected = {name: settings.providers[name] for name in self.providers}
         if any(not config.enabled for config in selected.values()):
             raise LiveConfigurationError("live_provider_disabled")
+        # The service refuses a credential that any other configured provider uses, enabled
+        # or not. Narrowing first would hide the unselected ones, so check against the
+        # complete configuration: the same rule the narrowed run would have skipped.
+        for name, config in selected.items():
+            if config.kind is ProviderKind.LLAMACPP:
+                continue
+            try:
+                isolated_inference_credential(
+                    settings, name, settings.secret(config.credential_env)
+                )
+                reporting_credential(settings, name, datetime.now(UTC))
+            except ProviderFailure as error:
+                raise LiveConfigurationError("live_shared_credential") from error
+            except ReportingError as error:
+                # Only isolation is fatal here; reporting has its own opt-in.
+                if error.issue is ReportingIssue.SHARED_CREDENTIAL:
+                    raise LiveConfigurationError("live_shared_credential") from error
         cloud_count = sum(config.kind is not ProviderKind.LLAMACPP for config in selected.values())
         with localcontext(prec=64):
             if self.request_cap * cloud_count > self.total_cap:

@@ -369,7 +369,10 @@ that cap. The actual reservation is checked against the per-call ceiling inside
 the admission transaction before dispatch; this ceiling remains effective
 across calendar renewal and does not alter the USD 100 opening.
 Missing or invalid configuration or caps fail an opted-in run;
-they are not a pass. Do not run against production DB, spool or NAS state.
+they are not a pass. A selected provider's credential must also be isolated from
+every other configured provider, including unselected and disabled ones: a shared
+value fails the run (`live_shared_credential`) before any call or local state.
+Do not run against production DB, spool or NAS state.
 
 Reporting has a separate smoke test and requires explicit
 `EMERGENCE_LIVE_REPORTING=1` in addition to live opt-in. Leave that flag

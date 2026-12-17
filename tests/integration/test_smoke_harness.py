@@ -10,8 +10,9 @@ from _gateway_fixture import NOW, Clock, answer, settings_for
 from anyio import Path as AsyncPath
 from httpx import AsyncClient
 
+from emergence.config import ProviderConfig, ProviderKind, QuotaPolicy
 from emergence.resources.ledger import BudgetError
-from tests.live.contract import LiveOptions
+from tests.live.contract import LiveConfigurationError, LiveOptions
 from tests.live.test_providers import prepared_run
 from tests.live.test_providers import test_selected_provider_inference as invoke_smoke
 
@@ -115,3 +116,50 @@ async def test_smoke_ceiling_is_checked_inside_admission_after_calendar_renewal(
             )
     assert calls == []
     assert len(set(periods)) == 2
+
+
+@pytest.mark.anyio
+async def test_smoke_refuses_before_any_call_or_state_when_an_unselected_provider_shares_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolation is judged against everything configured, not only what was selected."""
+    monkeypatch.delenv("EMERGENCE_LIVE", raising=False)
+    monkeypatch.setenv("TEST_E005_INFERENCE", "synthetic-smoke-inference-key")
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return answer()
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(AsyncClient, transport=httpx.MockTransport(respond))
+    )
+    source = settings_for().model_copy(
+        update={
+            "providers": {
+                "p": settings_for().providers["p"],
+                "q": ProviderConfig(
+                    enabled=False,
+                    kind=ProviderKind.MINIMAX,
+                    base_url="https://unselected-fixture.invalid/v1",
+                    quota_policy=QuotaPolicy.LOCAL_LIMITS_ONLY,
+                    credential_env="TEST_E005_INFERENCE",
+                ),
+            }
+        }
+    )
+    config = tmp_path / "shared-key.yaml"
+    await AsyncPath(config).write_text(source.model_dump_json())
+    options = LiveOptions(
+        config=config,
+        providers=("p",),
+        models={},
+        max_output_tokens=8,
+        request_cap=Decimal("0.01"),
+        total_cap=Decimal("0.01"),
+    )
+    with pytest.raises(LiveConfigurationError, match="live_shared_credential"):
+        async with prepared_run(options, tmp_path, monkeypatch):
+            pytest.fail("the run must not become ready")
+    assert calls == []
+    assert not await AsyncPath(tmp_path / "smoke.sqlite3").exists()
