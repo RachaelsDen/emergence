@@ -122,7 +122,10 @@ reporting, even if that provider is disabled. The reverse also holds: inference
 refuses to dispatch (`shared_inference_credential`) when a provider's inference
 credential equals any other configured provider's inference or reporting
 credential, including a disabled provider's, or an API role token. Give each
-vendor its own named variable.
+vendor its own named variable. Two providers must not share a reporting
+credential either, even if one is disabled: polling refuses
+(`shared_reporting_credential`) instead of sending one provider's key to
+another provider's endpoint.
 
 The example starts at one concurrent request per provider, a 30-second
 deadline, 4096 conservative input units and at most 256 output tokens per

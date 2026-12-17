@@ -29,10 +29,12 @@ def reporting_credential(settings: Settings, provider_name: str, now: datetime) 
         if config.kind is ProviderKind.OPENAI or other_name != provider_name
     ):
         raise ReportingError(ReportingIssue.SHARED_CREDENTIAL)
-    if config.kind is not ProviderKind.OPENAI and any(
+    # A reporting value belongs to one provider. Another provider's polling must never
+    # send it, whatever that provider's kind and whether or not it is enabled.
+    if any(
         secret == settings.secret(provider.reporting_credential_env)
-        for provider in settings.providers.values()
-        if provider.kind is ProviderKind.OPENAI
+        for other_name, provider in settings.providers.items()
+        if other_name != provider_name
     ):
         raise ReportingError(ReportingIssue.SHARED_CREDENTIAL)
     return secret.get_secret_value()

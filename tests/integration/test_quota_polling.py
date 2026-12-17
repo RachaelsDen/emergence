@@ -353,14 +353,21 @@ async def test_concurrent_admin_polls_reconcile_once_and_warn_before_expiry(
 
 @pytest.mark.anyio
 async def test_partial_outage_preserves_local_and_inference_observations(
-    migrated_path: Path,
+    migrated_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Each provider keeps its own reporting credential; a shared one is refused.
+    monkeypatch.setenv("TEST_M_REPORTING", "synthetic-minimax-reporting-value")
+    monkeypatch.setenv("TEST_ABSENT_REPORTING", "synthetic-absent-reporting-value")
     settings = Settings(
         providers={
             "z": config(ProviderKind.ZAI),
-            "m": config(ProviderKind.MINIMAX),
-            "local": config(ProviderKind.LLAMACPP),
-            "absent": config(ProviderKind.MINIMAX, quota_url=None),
+            "m": config(ProviderKind.MINIMAX, reporting_credential_env="TEST_M_REPORTING"),
+            "local": config(ProviderKind.LLAMACPP, reporting_credential_env=None),
+            "absent": config(
+                ProviderKind.MINIMAX,
+                quota_url=None,
+                reporting_credential_env="TEST_ABSENT_REPORTING",
+            ),
         },
     )
     broken = False
@@ -431,9 +438,21 @@ async def test_http_timeout_is_an_unavailable_observation(migrated_path: Path) -
 
 
 @pytest.mark.anyio
-async def test_run_caps_concurrency_and_cancels_inflight_poll(migrated_path: Path) -> None:
+async def test_run_caps_concurrency_and_cancels_inflight_poll(
+    migrated_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each provider keeps its own reporting credential; a shared one is refused.
+    names = ("a", "b", "c")
+    for name in names:
+        variable = f"TEST_{name.upper()}_REPORTING"
+        monkeypatch.setenv(variable, f"synthetic-{name}-reporting-value")
     settings = Settings(
-        providers={name: config(ProviderKind.MINIMAX) for name in ("a", "b", "c")},
+        providers={
+            name: config(
+                ProviderKind.MINIMAX, reporting_credential_env=f"TEST_{name.upper()}_REPORTING"
+            )
+            for name in names
+        },
         poll_concurrency=1,
     )
     entered, exited = Event(), Event()

@@ -210,3 +210,56 @@ async def test_reporting_blocks_other_provider_inference_secret_but_allows_own(
         (accepted,) = await monitor.poll_once("subscription")
         assert accepted.status == "experimental" and accepted.issue is None
         assert dispatched == [f"Bearer {own_secret}"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("polling", [ProviderKind.ZAI, ProviderKind.MINIMAX, ProviderKind.OPENAI])
+@pytest.mark.parametrize("other_kind", list(ProviderKind))
+@pytest.mark.parametrize("other_enabled", [True, False])
+async def test_reporting_rejects_a_value_another_provider_also_uses_for_reporting(
+    migrated_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    polling: ProviderKind,
+    other_kind: ProviderKind,
+    other_enabled: bool,
+) -> None:
+    shared = "synthetic-shared-reporting-value"
+    monkeypatch.setenv("TEST_POLLING_REPORTING", shared)
+    monkeypatch.setenv("TEST_OTHER_REPORTING", shared)
+    settings = Settings(
+        providers={
+            "polling": config(polling, reporting_credential_env="TEST_POLLING_REPORTING"),
+            "other": config(
+                other_kind,
+                enabled=other_enabled,
+                reporting_credential_env="TEST_OTHER_REPORTING",
+                project="proj_other",
+            ),
+        }
+    )
+    dispatched: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        dispatched.append(request.headers["Authorization"])
+        return httpx.Response(
+            200, json={"data": {"limits": [{"type": "TOKENS_LIMIT", "percentage": 37}]}}
+        )
+
+    async with monitor_for(migrated_path, settings, handler) as (monitor, _):
+        # The polling provider's own key is never sent while another provider shares it.
+        blocked = await monitor.poll_once("polling")
+        assert len(blocked) == (2 if polling is ProviderKind.OPENAI else 1)
+        assert all(
+            (item.status, item.issue, item.raw_payload_ref)
+            == ("unavailable", ReportingIssue.SHARED_CREDENTIAL, None)
+            for item in blocked
+        )
+        assert dispatched == []
+
+        monkeypatch.setenv("TEST_POLLING_REPORTING", "synthetic-own-reporting-value")
+        allowed = await monitor.poll_once("polling")
+        assert all(item.issue is not ReportingIssue.SHARED_CREDENTIAL for item in allowed)
+        # OpenAI fetches a usage report and a costs report; the others poll one endpoint.
+        assert dispatched == ["Bearer synthetic-own-reporting-value"] * (
+            2 if polling is ProviderKind.OPENAI else 1
+        )
