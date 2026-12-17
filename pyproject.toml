@@ -52,4 +52,6 @@ venv = ".venv"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# Dump every thread's stack when one test exceeds this; the slowest takes about ten seconds.
+faulthandler_timeout = 120
 markers = ["live: explicitly enabled, bounded provider integration tests"]
