@@ -59,7 +59,12 @@ target unit is installed.
    not authority and holds nothing the event history lacks. Readiness requires
    that trigger. If the table is ever found inconsistent, stop the service and
    rebuild it with `alembic downgrade 0004_admission_indexes` followed by
-   `alembic upgrade head`; no history is lost.
+   `alembic upgrade head`; no history is lost. Revision `0006` does the same for
+   observations: `quota_observation_latest` holds the newest observation of each
+   group that admission or reporting reads, kept current by two triggers and
+   filled from existing observations when upgrading. Readiness requires both.
+   Rebuild it the same way, with `alembic downgrade 0005_request_latest_events`
+   followed by `alembic upgrade head`.
 5. Install `deploy/systemd/emergence.service` under
    `/etc/systemd/system/`. Run `systemctl daemon-reload`, then
    `systemctl enable --now emergence.service`. Check

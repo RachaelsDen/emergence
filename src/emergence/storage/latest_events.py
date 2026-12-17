@@ -2,14 +2,12 @@
 
 from typing import Final
 
-from sqlalchemy import Column, ForeignKey, Index, Integer, MetaData, Table, Text, literal, text
-from sqlalchemy.dialects import sqlite
+from sqlalchemy import Column, ForeignKey, Index, Integer, MetaData, Table, Text, text
 
+from ._sqlite import sqlite_literal
 from .models import requests
 
 metadata: Final = MetaData()
-
-SCHEMA_HEAD: Final = "0005_request_latest_events"
 
 # The event kinds whose request still holds a monetary hold, a concurrency slot or
 # spool capacity. Every other kind is final: no event is appended after it.
@@ -18,15 +16,8 @@ LIVE_KINDS: Final = ("admitted", "dispatched", "ambiguous")
 # SQLite consults a partial index only for a filter it can prove stays inside the
 # index, and the proof needs the same literals on both sides: a bound parameter
 # proves nothing. The kinds are fixed here, never input, so both the index and the
-# query quote them with SQLite's own rendering of a string literal.
-LIVE_KINDS_SQL: Final = ", ".join(
-    str(
-        literal(kind, Text).compile(
-            dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True}
-        )
-    )
-    for kind in LIVE_KINDS
-)
+# query quote them as literals.
+LIVE_KINDS_SQL: Final = ", ".join(sqlite_literal(kind) for kind in LIVE_KINDS)
 
 # Derived, never authority: one row per request, equal to its event with the highest
 # sequence. A trigger keeps it current within the event's own transaction, so reading
@@ -40,13 +31,16 @@ request_latest_events: Final = Table(
     Column("kind", Text, nullable=False),
 )
 
-TRACKING_TRIGGER: Final = "request_events_track_latest"
-TRACKING_SQL: Final = (
-    "CREATE TRIGGER request_events_track_latest AFTER INSERT ON request_events BEGIN "
-    "INSERT INTO request_latest_events (request_id, sequence, kind) "
-    "VALUES (NEW.request_id, NEW.sequence, NEW.kind) "
-    "ON CONFLICT (request_id) DO UPDATE SET sequence = excluded.sequence, kind = excluded.kind "
-    "WHERE excluded.sequence > request_latest_events.sequence; END"
+TRACKING_TRIGGERS: Final = (
+    (
+        "request_events_track_latest",
+        "CREATE TRIGGER request_events_track_latest AFTER INSERT ON request_events BEGIN "
+        "INSERT INTO request_latest_events (request_id, sequence, kind) "
+        "VALUES (NEW.request_id, NEW.sequence, NEW.kind) "
+        "ON CONFLICT (request_id) DO UPDATE SET "
+        "sequence = excluded.sequence, kind = excluded.kind "
+        "WHERE excluded.sequence > request_latest_events.sequence; END",
+    ),
 )
 REBUILD: Final = (
     "INSERT INTO request_latest_events (request_id, sequence, kind) "

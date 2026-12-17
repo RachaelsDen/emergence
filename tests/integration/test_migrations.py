@@ -62,6 +62,8 @@ async def test_wal_allows_writes_with_a_reader_and_is_required_for_readiness(
         "missing_gateway_trigger",
         "missing_archive_trigger",
         "missing_latest_events_trigger",
+        "missing_observation_trigger",
+        "missing_applicable_trigger",
     ],
 )
 async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: str) -> None:
@@ -72,6 +74,8 @@ async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: st
         "missing_gateway_trigger": "DROP TRIGGER request_capacity_no_update",
         "missing_archive_trigger": "DROP TRIGGER archive_destination_no_update",
         "missing_latest_events_trigger": "DROP TRIGGER request_events_track_latest",
+        "missing_observation_trigger": "DROP TRIGGER quota_observations_track_latest",
+        "missing_applicable_trigger": "DROP TRIGGER quota_observations_track_applicable",
     }
     async with Database(migrated_path) as database:
         assert await database.readiness()
@@ -246,3 +250,76 @@ def test_latest_events_upgrade_fills_the_table_from_history_and_tracks_new_event
     command.downgrade(config, "0004_admission_indexes")
     command.upgrade(config, "head")
     assert latest() == [("finished", 3, "ambiguous"), ("in-flight", 2, "ambiguous")]
+
+
+def test_observation_latest_upgrade_fills_the_table_from_history_and_tracks_new_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "observation-latest.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    statement = (
+        "INSERT INTO quota_observations (provider_id, resource, unit, remaining, observed_at, "
+        "source, status) VALUES (?, ?, 'requests', ?, ?, ?, ?)"
+    )
+
+    def latest() -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute(
+                "SELECT scope, provider_id, source, resource, unavailable, id "
+                "FROM quota_observation_latest "
+                "ORDER BY scope, provider_id, source, resource, unavailable"
+            ).fetchall()
+
+    def append(*observations: tuple[str, str, str | None, str, str, str]) -> None:
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.executemany(statement, observations)
+
+    command.upgrade(config, "0005_request_latest_events")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO providers VALUES ('p', 'openai')")
+    early, on_time, later = (
+        "2026-11-01T00:00:00+00:00",
+        "2026-11-20T00:00:00+00:00",
+        "2026-11-21T00:00:00+00:00",
+    )
+    # An older observation appended after a newer one: identifiers 3 and 4.
+    append(
+        ("p", "requests", "5", on_time, "reporting:fixture", "observed"),
+        ("p", "requests", None, later, "reporting:fixture", "unavailable"),
+        ("p", "credits", "0", on_time, "reporting:fixture", "verified"),
+        ("p", "credits", "9", early, "reporting:fixture", "verified"),
+        ("p", "inference", "1", on_time, "operator", "observed"),
+    )
+    filled = [
+        (0, "p", "", "credits", 0, 3),
+        (0, "p", "", "inference", 0, 5),
+        (0, "p", "", "requests", 0, 2),
+        # Only observations that count as capacity compete in this scope.
+        (1, "p", "", "credits", 0, 3),
+        (1, "p", "", "inference", 0, 5),
+        (1, "p", "", "requests", 0, 1),
+        (2, "p", "operator", "inference", 0, 5),
+        (2, "p", "reporting:fixture", "credits", 0, 3),
+        (2, "p", "reporting:fixture", "requests", 0, 1),
+        (2, "p", "reporting:fixture", "requests", 1, 2),
+    ]
+    command.upgrade(config, "head")
+    assert latest() == filled
+    # Appending afterwards is tracked by the triggers alone, in every scope.
+    append(("p", "requests", "2", "2026-11-22T00:00:00+00:00", "reporting:fixture", "observed"))
+    tracked = [
+        (row[0], row[1], row[2], row[3], row[4], 6) if row[3] == "requests" and row[4] == 0 else row
+        for row in filled
+    ]
+    assert latest() == tracked
+    command.downgrade(config, "0005_request_latest_events")
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN "
+            "('quota_observation_latest', 'quota_observations_track_latest', "
+            "'quota_observations_track_applicable')"
+        ).fetchone() == (0,)
+    # The observations are untouched and suffice to rebuild the table.
+    command.upgrade(config, "head")
+    assert latest() == tracked

@@ -17,6 +17,7 @@ from emergence.config import SafeModel, Settings
 from emergence.storage.archive import RecordKey, Spool, SpoolError
 from emergence.storage.database import Database
 from emergence.storage.models import archive_references, quota_observations, usage_transactions
+from emergence.storage.observation_latest import Scope, quota_observation_latest
 from emergence.storage.repositories import ArchiveReference
 
 from .reporting_openai import MAX_REPORT_DIMENSIONS
@@ -238,38 +239,29 @@ class ReportingStore:
     async def latest(self, settings: Settings, now: datetime) -> tuple[QuotaObservation, ...]:
         quota = quota_observations.c
         archive = archive_references.c
+        newest = quota_observation_latest.c
         enabled = tuple(name for name, provider in settings.providers.items() if provider.enabled)
-        # Categories persisted before the Z.ai allowlist are retired, not stale forever.
-        ranked = (
-            select(
-                quota_observations,
-                func.row_number()
-                .over(
-                    partition_by=(
-                        quota.provider_id,
-                        quota.source,
-                        quota.resource,
-                        quota.status == "unavailable",
-                    ),
-                    order_by=(quota.observed_at.desc(), quota.id.desc()),
-                )
-                .label("rank"),
-            )
-            .where(
-                quota.provider_id.in_(enabled),
-                (quota.source != "reporting:zai")
-                | (quota.status == "unavailable")
-                | quota.resource.in_(sorted(ZAI_CATEGORIES)),
-            )
-            .subquery()
-        )
-        query = (
-            select(ranked, archive.checksum, archive.size_bytes)
-            .outerjoin(archive_references, ranked.c.raw_archive_record_id == archive.record_id)
-            .where(ranked.c.rank == 1)
-            .order_by(ranked.c.observed_at.desc(), ranked.c.id.desc())
-        )
         async with self.database.session() as session:
+            # Each group's newest observation comes from the table a trigger keeps
+            # current, so the cost follows the number of groups, not the polling history.
+            # Categories persisted before the Z.ai allowlist are retired, not stale forever.
+            identifiers = list(
+                await session.scalars(
+                    select(newest.id).where(
+                        newest.scope == Scope.REPORTING,
+                        newest.provider_id.in_(enabled),
+                        (newest.source != "reporting:zai")
+                        | (newest.unavailable == 1)
+                        | newest.resource.in_(sorted(ZAI_CATEGORIES)),
+                    )
+                )
+            )
+            query = (
+                select(quota_observations, archive.checksum, archive.size_bytes)
+                .outerjoin(archive_references, quota.raw_archive_record_id == archive.record_id)
+                .where(quota.id.in_(identifiers))
+                .order_by(quota.observed_at.desc(), quota.id.desc())
+            )
             rows = (await session.execute(query)).all()
 
         results: list[QuotaObservation] = []

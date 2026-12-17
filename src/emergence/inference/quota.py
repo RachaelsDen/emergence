@@ -21,6 +21,11 @@ from emergence.storage.models import (
     requests,
     usage_transactions,
 )
+from emergence.storage.observation_latest import (
+    APPLICABLE_STATUSES,
+    Scope,
+    quota_observation_latest,
+)
 
 # Units whose need is counted against commitments made since the observation.
 _COUNTED_UNITS: Final = frozenset(
@@ -99,6 +104,23 @@ async def _commitments(
     ).all()
 
 
+async def _newest(session: AsyncSession, provider: str, scope: Scope) -> dict[str, Row[Any]]:
+    """The newest observation of each resource, drawn from one scope.
+
+    The rows come from the table a trigger keeps current, so the cost follows the
+    number of resources rather than the polling history. An observation stays
+    relevant however old it is: a stale zero still blocks, and under
+    `local_limits_only` a stale positive balance still admits.
+    """
+    latest = quota_observation_latest.c
+    rows = await session.execute(
+        select(quota_observations)
+        .join(quota_observation_latest, latest.id == quota_observations.c.id)
+        .where(latest.scope == scope, latest.provider_id == provider)
+    )
+    return {row.resource: row for row in rows}
+
+
 async def check_quota(
     settings: Settings,
     session: AsyncSession,
@@ -110,29 +132,9 @@ async def check_quota(
 ) -> None:
     config = settings.providers[invocation.provider]
     model = config.models[invocation.model]
-    ordered = select(
-        quota_observations,
-        func.row_number()
-        .over(
-            partition_by=quota_observations.c.resource,
-            order_by=(
-                quota_observations.c.observed_at.desc(),
-                quota_observations.c.id.desc(),
-            ),
-        )
-        .label("rank"),
-    ).where(quota_observations.c.provider_id == invocation.provider)
-    latest = ordered.subquery()
-    latest_rows = {
-        row.resource: row for row in await session.execute(select(latest).where(latest.c.rank == 1))
-    }
-    ranked = ordered.where(
-        quota_observations.c.status.in_(("verified", "observed")),
-        quota_observations.c.remaining.is_not(None),
-    ).subquery()
-    rows = {
-        row.resource: row for row in await session.execute(select(ranked).where(ranked.c.rank == 1))
-    }
+    latest_rows = await _newest(session, invocation.provider, Scope.RESOURCE)
+    # Only observations that count as capacity compete here; the trigger holds the rule.
+    rows = await _newest(session, invocation.provider, Scope.APPLICABLE)
     for resource, row in latest_rows.items():
         if row.remaining is not None or row.quota_limit is not None or row.status == "unavailable":
             rows.setdefault(resource, row)
@@ -155,9 +157,7 @@ async def check_quota(
         expired = _expired(row, now)
         if expired and config.quota_policy is QuotaPolicy.LOCAL_LIMITS_ONLY:
             continue
-        remaining = (
-            row.remaining if not expired and row.status in ("verified", "observed") else None
-        )
+        remaining = row.remaining if not expired and row.status in APPLICABLE_STATUSES else None
         if remaining is not None and remaining <= 0:
             raise GatewayError("provider_capacity_exhausted", 429)
         fresh = (
