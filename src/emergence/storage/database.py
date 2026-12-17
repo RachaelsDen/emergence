@@ -13,11 +13,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from .admission_indexes import SCHEMA_HEAD
 from .archive_state import AUTHORITY_TABLES as ARCHIVE_AUTHORITY
 from .archive_state import metadata as archive_metadata
 from .gateway_state import AUTHORITY_TABLES as GATEWAY_AUTHORITY
 from .gateway_state import metadata as gateway_metadata
+from .latest_events import SCHEMA_HEAD, TRACKING_SQL, TRACKING_TRIGGER
+from .latest_events import metadata as latest_metadata
 from .models import AUTHORITY_TABLES, metadata, trigger_definitions
 
 BUSY_TIMEOUT_MS: Final = 1000
@@ -96,7 +97,7 @@ class Database:
                 await session.close()
 
     async def readiness(self) -> bool:
-        """Check WAL mode, the Alembic revision, table columns and authority triggers."""
+        """Check WAL mode, the Alembic revision, table columns and required triggers."""
         tables = (*metadata.sorted_tables, *gateway_metadata.sorted_tables)
         authorities = (*AUTHORITY_TABLES, *GATEWAY_AUTHORITY)
         try:
@@ -106,16 +107,23 @@ class Database:
                 versions = await session.scalars(text("SELECT version_num FROM alembic_version"))
                 if tuple(versions) != (SCHEMA_HEAD,):
                     return False
-                for table in (*tables, *archive_metadata.sorted_tables):
+                for table in (
+                    *tables,
+                    *latest_metadata.sorted_tables,
+                    *archive_metadata.sorted_tables,
+                ):
                     await session.execute(select(table).limit(0))
                 result = await session.execute(
                     text("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
                 )
                 definitions = {row[0]: row[1] for row in result}
-                return all(
-                    definitions.get(name) == sql
+                required = {
+                    name: sql
                     for table in (*authorities, *ARCHIVE_AUTHORITY)
                     for name, sql in trigger_definitions(table).items()
-                )
+                }
+                # Without it new events would stop updating the table admission reads.
+                required[TRACKING_TRIGGER] = TRACKING_SQL
+                return all(definitions.get(name) == sql for name, sql in required.items())
         except SQLAlchemyError:
             return False

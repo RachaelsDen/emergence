@@ -2,8 +2,6 @@
 
 from typing import Final
 
-SCHEMA_HEAD: Final = "0004_admission_indexes"
-
 # Admission reads under the database writer. These indexes let it narrow history by
 # time and by provider instead of scanning tables that only ever grow. They change
 # no meaning: without them every check is still correct, only slower. The statements

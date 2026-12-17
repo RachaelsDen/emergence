@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .gateway_state import request_capacity
-from .models import archive_references, request_events, requests
+from .latest_events import LIVE_KINDS_SQL, request_latest_events
+from .models import archive_references, requests
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,25 +24,24 @@ class CapacityClaim:
 
 
 async def live_claims(session: AsyncSession) -> tuple[CapacityClaim, ...]:
-    latest = select(
-        request_events.c.request_id,
-        request_events.c.kind,
-        func.row_number()
-        .over(
-            partition_by=request_events.c.request_id,
-            order_by=request_events.c.sequence.desc(),
-        )
-        .label("rank"),
-    ).subquery()
+    """Return every request whose latest event still holds capacity or funds.
+
+    The latest event is read from the table a trigger keeps current, so the cost
+    follows the number of live claims, not the length of the event history. A claim
+    stays live however old it is: an ambiguous outcome waits for the operator, and an
+    interrupted admission waits for its replay or the next restart.
+    """
+    # The kinds are inlined rather than bound so that SQLite can prove the read stays
+    # inside the partial index; see LIVE_KINDS_SQL.
     rows = (
         await session.execute(
-            select(request_capacity, requests.c.provider_id, latest.c.kind)
+            select(request_capacity, requests.c.provider_id, request_latest_events.c.kind)
             .join(requests, requests.c.id == request_capacity.c.request_id)
-            .join(latest, latest.c.request_id == request_capacity.c.request_id)
-            .where(
-                latest.c.rank == 1,
-                latest.c.kind.in_(("admitted", "dispatched", "ambiguous")),
+            .join(
+                request_latest_events,
+                request_latest_events.c.request_id == request_capacity.c.request_id,
             )
+            .where(request_latest_events.c.kind.in_(text(LIVE_KINDS_SQL)))
         )
     ).all()
     claims: list[CapacityClaim] = []

@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
@@ -10,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 
 from emergence.storage.admission_indexes import ADMISSION_INDEXES
 from emergence.storage.database import Database
+from emergence.storage.latest_events import request_live_index
 
 PROJECT = Path(__file__).resolve().parents[2]
 
@@ -59,6 +61,7 @@ async def test_wal_allows_writes_with_a_reader_and_is_required_for_readiness(
         "missing_trigger",
         "missing_gateway_trigger",
         "missing_archive_trigger",
+        "missing_latest_events_trigger",
     ],
 )
 async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: str) -> None:
@@ -68,6 +71,7 @@ async def test_readiness_rejects_unusable_schema(migrated_path: Path, damage: st
         "missing_trigger": "DROP TRIGGER reservation_events_no_update",
         "missing_gateway_trigger": "DROP TRIGGER request_capacity_no_update",
         "missing_archive_trigger": "DROP TRIGGER archive_destination_no_update",
+        "missing_latest_events_trigger": "DROP TRIGGER request_events_track_latest",
     }
     async with Database(migrated_path) as database:
         assert await database.readiness()
@@ -153,7 +157,7 @@ def test_admission_indexes_exist_after_upgrade_and_survive_a_round_trip(
     path = tmp_path / "indexes.sqlite3"
     monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
     config = Config(str(PROJECT / "alembic.ini"))
-    expected = {name for name, _ in ADMISSION_INDEXES}
+    expected = {name for name, _ in ADMISSION_INDEXES} | {request_live_index.name}
 
     def present() -> set[str]:
         with closing(sqlite3.connect(path)) as connection:
@@ -164,7 +168,81 @@ def test_admission_indexes_exist_after_upgrade_and_survive_a_round_trip(
 
     command.upgrade(config, "head")
     assert present() == expected
+    command.downgrade(config, "0004_admission_indexes")
+    assert present() == {name for name, _ in ADMISSION_INDEXES}
     command.downgrade(config, "0003_archive_destination")
     assert present() == set()
     command.upgrade(config, "head")
     assert present() == expected
+
+
+def test_latest_events_upgrade_fills_the_table_from_history_and_tracks_new_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "latest-events.sqlite3"
+    monkeypatch.setenv("EMERGENCE_DATABASE_PATH", str(path))
+    config = Config(str(PROJECT / "alembic.ini"))
+    event = (
+        "INSERT INTO request_events (request_id, sequence, kind, occurred_at) VALUES (?, ?, ?, ?)"
+    )
+
+    def latest() -> list[tuple[Any, ...]]:
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute(
+                "SELECT request_id, sequence, kind FROM request_latest_events ORDER BY request_id"
+            ).fetchall()
+
+    def append(*events: tuple[str, int, str]) -> None:
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.executemany(
+                event, [(r, s, k, "2026-11-20T00:00:00+00:00") for r, s, k in events]
+            )
+
+    command.upgrade(config, "0004_admission_indexes")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO providers VALUES ('p', 'openai')")
+        connection.execute("INSERT INTO models VALUES ('p', 'm', 'upstream-m')")
+        connection.executemany(
+            "INSERT INTO requests VALUES (?, 'fixture', ?, ?, 'p', 'm', NULL, NULL, "
+            "'2026-11-20T00:00:00+00:00')",
+            [(identity, identity, "a" * 64) for identity in ("finished", "in-flight")],
+        )
+    append(
+        ("finished", 0, "admitted"),
+        ("finished", 2, "completed"),
+        ("finished", 1, "dispatched"),
+        ("in-flight", 0, "admitted"),
+    )
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'request_latest_events'"
+        ).fetchone() == (0,)
+    command.upgrade(config, "head")
+    # History written before the revision is filled in once, highest sequence first.
+    assert latest() == [("finished", 2, "completed"), ("in-flight", 0, "admitted")]
+    # Events appended afterwards are tracked by the trigger alone.
+    append(("in-flight", 1, "dispatched"))
+    assert latest() == [("finished", 2, "completed"), ("in-flight", 1, "dispatched")]
+    command.downgrade(config, "0004_admission_indexes")
+    with closing(sqlite3.connect(path)) as connection:
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN "
+                "('request_latest_events', 'request_events_track_latest', "
+                f"'{request_live_index.name}')"
+            ).fetchall()
+            == []
+        )
+    # The event history is untouched and suffices to rebuild the table.
+    append(("in-flight", 2, "ambiguous"))
+    command.upgrade(config, "head")
+    assert latest() == [("finished", 2, "completed"), ("in-flight", 2, "ambiguous")]
+    # A dropped trigger leaves the table stale and readiness false. Rebuilding by
+    # downgrade and upgrade must not depend on the object that went missing.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TRIGGER request_events_track_latest")
+    append(("finished", 3, "ambiguous"))
+    assert latest() == [("finished", 2, "completed"), ("in-flight", 2, "ambiguous")]
+    command.downgrade(config, "0004_admission_indexes")
+    command.upgrade(config, "head")
+    assert latest() == [("finished", 3, "ambiguous"), ("in-flight", 2, "ambiguous")]

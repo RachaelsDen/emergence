@@ -52,7 +52,14 @@ target unit is installed.
    Alembic enables SQLite WAL mode. For an existing database, rerun the same
    command with the service stopped, even if it is already at the current
    revision. Readiness requires WAL mode; startup does not change it or create
-   or migrate the database.
+   or migrate the database. Revision `0005` adds `request_latest_events`, a
+   derived table holding each request's latest event so that admission does not
+   rank the whole event history. A trigger keeps it current whenever an event is
+   appended, and the upgrade fills it from existing history in one pass. It is
+   not authority and holds nothing the event history lacks. Readiness requires
+   that trigger. If the table is ever found inconsistent, stop the service and
+   rebuild it with `alembic downgrade 0004_admission_indexes` followed by
+   `alembic upgrade head`; no history is lost.
 5. Install `deploy/systemd/emergence.service` under
    `/etc/systemd/system/`. Run `systemctl daemon-reload`, then
    `systemctl enable --now emergence.service`. Check
